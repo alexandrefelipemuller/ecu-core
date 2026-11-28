@@ -46,6 +46,21 @@ interface EcuTransport {
 
     fun stopLiveDataStream()
 
+    /**
+     * Pede ANTES de pausar o live stream as confirmações que a gravação pediria no meio do caminho
+     * (aviso de uso/veículo em movimento e, com [kind], "mudança grande" na tabela). A aprovação é
+     * reaproveitada pela gravação seguinte, que então não para esperando o usuário com a linha muda
+     * (pontes Wi-Fi/serial e simuladores derrubam conexão ociosa; Bluetooth instável idem).
+     * Recusa lança [io.ecucore.WriteNotPermittedException] / [io.ecucore.TableChangeRejectedException].
+     * Padrão: nada a confirmar (transportes sem guardas, ex.: demo).
+     */
+    suspend fun preauthorizeWrite(
+        operation: String,
+        kind: io.ecucore.model.TableChangeKind? = null,
+        values: List<List<Int>>? = null,
+        mapIndex: Int = 1,
+    ) {}
+
     suspend fun pauseLiveDataStream(timeoutMs: Long = 6000) {
         stopLiveDataStream()
     }

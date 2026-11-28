@@ -149,6 +149,9 @@ class EcuClient(
     private val pageCacheTtlMs: Long = PAGE_CACHE_TTL_MS,
 ) : io.ecucore.transport.EcuTransport {
     companion object {
+        /** Janela em que a aprovação de [preauthorizeWrite] vale (gravar + conferir + burn). */
+        internal const val PREAUTHORIZED_WRITE_WINDOW_MS = 60_000L
+
         private const val TAG = "EcuClient"
         /** STATUS3_DONELOG do firmware: logger de dente/gatilho/composto terminou (status3 bit 1). */
         private const val DONELOG_BIT = 0x02
@@ -316,12 +319,43 @@ class EcuClient(
      */
     var writeGuard: (suspend (operation: String) -> Boolean)? = null
 
+    /** Até quando o [writeGuard] já aprovado em [preauthorizeWrite] dispensa nova pergunta. */
+    private var writeGuardApprovedUntilMs: Long = 0L
+
+    /** "Mudança grande" já confirmada em [preauthorizeWrite]: uso único, mesma tabela e valores. */
+    private var preapprovedTableChange: Pair<TableChangeKind, List<List<Int>>>? = null
+
+    override suspend fun preauthorizeWrite(
+        operation: String,
+        kind: TableChangeKind?,
+        values: List<List<Int>>?,
+        mapIndex: Int,
+    ) {
+        writeGuard?.let { guard ->
+            if (!guard(operation)) throw WriteNotPermittedException(operation)
+            writeGuardApprovedUntilMs = MonotonicClock.nowMillis() + PREAUTHORIZED_WRITE_WINDOW_MS
+        }
+        if (kind == null || values == null) return
+        confirmTableChange(kind, values) {
+            when (kind) {
+                TableChangeKind.VE -> readVeTable(mapIndex).values
+                TableChangeKind.IGNITION -> readIgnitionTable(mapIndex).values
+                TableChangeKind.AFR -> readAfrTable().values
+            }
+        }
+        preapprovedTableChange = kind to values
+    }
+
     private suspend fun confirmTableChange(
         kind: TableChangeKind,
         updated: List<List<Int>>,
         readCurrent: suspend () -> List<List<Int>>,
     ) {
         val guard = tableChangeGuard ?: return
+        if (preapprovedTableChange?.let { it.first == kind && it.second == updated } == true) {
+            preapprovedTableChange = null
+            return
+        }
         val current = try {
             readCurrent()
         } catch (e: CancellationException) {
@@ -5246,6 +5280,7 @@ class EcuClient(
             )
         }
         val guard = writeGuard ?: return
+        if (MonotonicClock.nowMillis() < writeGuardApprovedUntilMs) return
         if (!guard(operation)) throw WriteNotPermittedException(operation)
     }
 

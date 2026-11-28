@@ -264,6 +264,65 @@ class EcuClientVerifiedTableWriteTest {
     }
 
 
+    @Test
+    fun `preautorizacao pede as confirmacoes antes e a gravacao nao pergunta de novo`() = runBlocking {
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 37)
+        val client = newClient(ecu)
+        client.connect()
+        val metadata = client.getTableDefinitions()!!.veTable
+        ecu.load(metadata.page, metadata.offset, TableDomainFacade.prepareVeWrite(metadata, veTable(40)).data)
+        var tableAsks = 0
+        var writeAsks = 0
+        client.tableChangeGuard = { tableAsks++; true }
+        client.writeGuard = { writeAsks++; true }
+
+        client.preauthorizeWrite("writeVeTable", io.ecucore.model.TableChangeKind.VE, veTable(90).values, 1)
+        assertEquals(1, tableAsks)
+        assertEquals(1, writeAsks)
+
+        client.writeVeTable(veTable(90), 1)
+
+        assertEquals(1, tableAsks, "gravação não pode perguntar mudança grande de novo")
+        assertEquals(1, writeAsks, "gravação/burn não podem pedir o aviso de novo")
+        assertEquals(1, ecu.burns)
+    }
+
+    @Test
+    fun `preautorizacao recusada nao grava nada`() = runBlocking {
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 37)
+        val client = newClient(ecu)
+        client.connect()
+        val metadata = client.getTableDefinitions()!!.veTable
+        val original = TableDomainFacade.prepareVeWrite(metadata, veTable(40)).data
+        ecu.load(metadata.page, metadata.offset, original)
+        client.tableChangeGuard = { false }
+
+        assertFailsWith<TableChangeRejectedException> {
+            client.preauthorizeWrite("writeVeTable", io.ecucore.model.TableChangeKind.VE, veTable(90).values, 1)
+        }
+
+        assertContentEquals(original, ecu.read(metadata.page, metadata.offset, original.size))
+        assertEquals(0, ecu.burns)
+    }
+
+    @Test
+    fun `aprovacao de mudanca grande vale so para a mesma tabela`() = runBlocking {
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 37)
+        val client = newClient(ecu)
+        client.connect()
+        val metadata = client.getTableDefinitions()!!.veTable
+        ecu.load(metadata.page, metadata.offset, TableDomainFacade.prepareVeWrite(metadata, veTable(40)).data)
+        var tableAsks = 0
+        client.tableChangeGuard = { tableAsks++; tableAsks == 1 }
+
+        client.preauthorizeWrite("writeVeTable", io.ecucore.model.TableChangeKind.VE, veTable(90).values, 1)
+
+        // Outra tabela (valores diferentes) não herda a aprovação: pergunta de novo e aqui é recusada.
+        assertFailsWith<TableChangeRejectedException> { client.writeVeTable(veTable(100), 1) }
+        assertEquals(2, tableAsks)
+        assertEquals(0, ecu.burns)
+    }
+
     // ---- P0: restauração/backup de páginas e integridade ao redor do burn -------------------------
 
     private fun restoreImage(fill: Int) = ByteArray(128) { fill.toByte() }
