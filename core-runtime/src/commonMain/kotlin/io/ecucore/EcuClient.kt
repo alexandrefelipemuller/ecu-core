@@ -169,6 +169,7 @@ class EcuClient(
         // Esperar mais que o timeout de recepção serial do firmware (~400ms) deixa a ECU
         // descartar o frame parcial e voltar a aceitar comandos alinhados.
         private const val LIVE_DATA_DESYNC_RESYNC_DELAY_MS = 450L
+        private const val ANTI_THEFT_BURN_MAX_ATTEMPTS = 3
         // Marcador estável na mensagem de erro quando o stream desiste por dessincronização
         // persistente num link que já estava funcionando. Usado pelo app para classificar a
         // falha como condição de link (ruído/perda de bytes), não como defeito de protocolo.
@@ -2407,13 +2408,38 @@ class EcuClient(
         )
     }
 
+    /** Grava e confere na RAM, sem burn: a trava/destrava queima a tabela uma vez só no fim ([burnMegaSpeedAntiTheft]). */
     private suspend fun writeMegaSpeedAntiTheftBytes(offset: Int, data: ByteArray, label: String) {
         val current = readConfigChunk(MegaSpeedAntiTheft.TABLE_ID, offset, data.size)
         if (current.contentEquals(data)) return
         writeMsTableVerified(
-            TableRegions(listOf(TableRegion(MegaSpeedAntiTheft.TABLE_ID, offset, data)), setOf(MegaSpeedAntiTheft.TABLE_ID)),
+            TableRegions(listOf(TableRegion(MegaSpeedAntiTheft.TABLE_ID, offset, data)), emptySet()),
             "MegaSpeed antifurto ($label)",
         )
+    }
+
+    /**
+     * Achado de campo 2026-11 (MegaSpeed via Wi-Fi): o ACK do 'b' chegou como lixo (`0x0D0A` lido
+     * como tamanho, "Response too large: 3338 bytes") depois de a ECU já ter aplicado a trava. A
+     * exceção abortava a sequência no meio e o app achava que não tinha travado. O burn é
+     * idempotente: com a RAM já conferida, um ACK ilegível é repetido após limpar o buffer.
+     */
+    private suspend fun burnMegaSpeedAntiTheft(label: String) {
+        var lastError: Exception? = null
+        repeat(ANTI_THEFT_BURN_MAX_ATTEMPTS) { attempt ->
+            try {
+                protocol.burnTable(MegaSpeedAntiTheft.TABLE_ID, EcuFamily.MS3)
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                Logger.w(TAG, "Antifurto ($label): burn ${attempt + 1}/$ANTI_THEFT_BURN_MAX_ATTEMPTS falhou: ${e.message}")
+                delay(LIVE_DATA_DESYNC_RESYNC_DELAY_MS)
+                runCatching { connection.clearInputBuffer() }
+            }
+        }
+        throw Exception("Antifurto ($label): gravado na RAM, mas o burn não confirmou: ${lastError?.message}", lastError)
     }
 
     private suspend fun readAntiTheftOptionsByte(): Int =
@@ -2451,6 +2477,7 @@ class EcuClient(
             MegaSpeedAntiTheft.encode(MegaSpeedAntiTheft.LOCKED_REV_LIMIT),
             "limite em 0 RPM",
         )
+        burnMegaSpeedAntiTheft("travar")
         return original.toRaw()
     }
 
@@ -2458,7 +2485,10 @@ class EcuClient(
     private suspend fun unlockMegaSpeedAntiTheft(originalRaw: Int?) {
         val state = readMegaSpeedAntiTheft()
         if (!state.locked) {
-            Logger.d(TAG, "Antifurto: ECU já destravada; nada a gravar")
+            // RAM já destravada: queima mesmo assim, porque uma destrava anterior pode ter parado
+            // no burn e deixado a flash travada (voltaria a travar no próximo liga/desliga).
+            Logger.d(TAG, "Antifurto: ECU já destravada na RAM; só confirma o burn")
+            burnMegaSpeedAntiTheft("destravar (só burn)")
             return
         }
         val stash = readConfigChunk(MegaSpeedAntiTheft.TABLE_ID, MegaSpeedAntiTheft.MARKER_OFFSET, MegaSpeedAntiTheft.STASH_LENGTH)
@@ -2481,6 +2511,7 @@ class EcuClient(
         options = MegaSpeedAntiTheft.REV_LIMIT_FUEL_CUT.write(options, original.fuelCut)
         writeMegaSpeedAntiTheftBytes(MegaSpeedAntiTheft.OPTIONS_OFFSET, byteArrayOf(options.toByte()), "opções originais")
         writeMegaSpeedAntiTheftBytes(MegaSpeedAntiTheft.MARKER_OFFSET, ByteArray(MegaSpeedAntiTheft.STASH_LENGTH), "apaga assinatura")
+        burnMegaSpeedAntiTheft("destravar")
     }
 
     private class SpeeduinoAntiTheftState(val marker: Int, val revLimitStored: Int, val protectMinRpmStored: Int) {
@@ -2579,7 +2610,10 @@ class EcuClient(
     private suspend fun unlockSpeeduinoAntiTheft(originalRaw: Int?) {
         val state = readSpeeduinoAntiTheft()
         if (!state.locked) {
-            Logger.d(TAG, "Antifurto: ECU já destravada; nada a gravar")
+            // RAM já destravada: queima mesmo assim, porque uma destrava anterior pode ter parado
+            // no burn e deixado a flash travada (voltaria a travar no próximo liga/desliga).
+            Logger.d(TAG, "Antifurto: ECU já destravada na RAM; só confirma o burn")
+            burnMegaSpeedAntiTheft("destravar (só burn)")
             return
         }
         val original = try {
