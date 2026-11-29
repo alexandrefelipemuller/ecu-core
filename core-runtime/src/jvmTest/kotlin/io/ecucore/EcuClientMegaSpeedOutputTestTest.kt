@@ -191,7 +191,14 @@ class EcuClientMegaSpeedOutputTestTest {
         c.executeMegaSpeedTestCommand(MegaSpeedTestCommand.IDLE_ON)
         assertEquals(listOf(0x30, 0x39, 0x0A), ecu.commandWrites().single().data.map { it.toInt() and 0xFF })
         c.emergencyStopMegaSpeedTest()
-        assertEquals(MegaSpeedTestCommand.STOP_ALL.map { it.code }, codes(ecu).drop(1))
+        // Só a lenta foi usada: o firmware recusaria os outros 8 comandos fora do modo de teste.
+        assertEquals(listOf(MegaSpeedTestCommand.IDLE_OFF.code), codes(ecu).drop(1))
+
+        val before = codes(ecu).size
+        setLive(ecu, rpm = 0, testMode = true)
+        c.executeMegaSpeedTestCommand(MegaSpeedTestCommand.FUEL_PUMP_ON)
+        c.emergencyStopMegaSpeedTest()
+        assertEquals(MegaSpeedTestCommand.STOP_ALL.map { it.code }, codes(ecu).drop(before + 1))
     }
 
     @Test

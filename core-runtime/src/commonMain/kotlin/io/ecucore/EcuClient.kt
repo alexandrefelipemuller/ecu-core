@@ -2002,6 +2002,10 @@ class EcuClient(
 
     // MS2/Extra 3.4.x usa os mesmos comandos (cmdtest*), a mesma página 4 (testop_*, iacpostest) e o
     // mesmo status3 @80 do MegaSpeed: conferido entre microsquirt.ini 3.4.4 e Atual_MegaSpeedMS2-X.ini.
+    /** Algum teste que não o da lenta foi acionado neste client (exige a parada completa). */
+    @kotlin.concurrent.Volatile
+    private var nonIdleTestUsed = false
+
     private fun requireMegaSpeedTest() {
         val family = firmwareInfo?.family
         if (family != EcuFamily.MEGASPEED && family != EcuFamily.MS2) {
@@ -2072,6 +2076,7 @@ class EcuClient(
                 }
             }
         }
+        if (!command.isOff && command.kind != MegaSpeedTestKind.IDLE_ACTUATOR) nonIdleTestUsed = true
         sendMegaSpeedTestFrame(command)
         if (command.isOff) {
             // Desligar algo não cancela o watchdog (pode haver outra saída ligada); só STOP_TEST_MODE o encerra.
@@ -2094,7 +2099,15 @@ class EcuClient(
     private suspend fun sendMegaSpeedStopAll(): Int {
         var failures = 0
         // Tudo é tentado mesmo que um falhe; sem ensureWritable: desligar nunca é bloqueado.
-        for (command in MegaSpeedTestCommand.STOP_ALL) {
+        // MS2/Extra: fora do modo de teste o firmware recusa tudo que não é da lenta (do_testmode) e cada recusa
+        // custava ~1,2 s de canal parado (campo 2026-11: 8 falhas, 10 s sem live data). Se só a lenta foi usada
+        // nesta conexão, basta devolver a válvula.
+        val commands = if (firmwareInfo?.family == EcuFamily.MS2 && !nonIdleTestUsed) {
+            listOf(MegaSpeedTestCommand.IDLE_OFF)
+        } else {
+            MegaSpeedTestCommand.STOP_ALL
+        }
+        for (command in commands) {
             try {
                 sendMegaSpeedTestFrame(command)
             } catch (e: CancellationException) {
