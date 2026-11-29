@@ -165,6 +165,40 @@ class EcuClientSpeeduinoAntiTheftTest {
     }
 
     @Test
+    fun `destravar ecu ja destravada nao grava nem queima`() = runBlocking<Unit> {
+        val (c, ecu) = connect()
+        c.unlockAntiTheft()
+        assertTrue(ecu.writes.isEmpty())
+        assertTrue(ecu.burns.isEmpty())
+        ecu.assertUserConfig()
+    }
+
+    @Test
+    fun `destrava interrompida no burn da assinatura conclui o burn na proxima tentativa`() = runBlocking<Unit> {
+        val (c, ecu) = connect()
+        c.lockAntiTheft()
+        // Recusa o burn só depois de a assinatura ter saído da RAM.
+        ecu.onFrame = { cmd, _ ->
+            if (cmd == 'b' && ecu.u8(9, 110) == 0) {
+                listOf(byteArrayOf(0x00, 0x01), byteArrayOf(0x84.toByte()), ByteArray(4))
+            } else {
+                null
+            }
+        }
+        assertFailsWith<Exception> { c.unlockAntiTheft() }
+        assertFalse(c.readAntiTheftLocked())
+        ecu.onFrame = null
+        ecu.writes.clear()
+        ecu.burns.clear()
+
+        c.unlockAntiTheft()
+
+        assertTrue(ecu.writes.isEmpty())
+        assertEquals(listOf(9), ecu.burns)
+        ecu.assertUserConfig()
+    }
+
+    @Test
     fun `marca da trava antiga pelo desafogador nao conta como trava`() = runBlocking<Unit> {
         val (c, ecu) = connect()
         ecu.load(9, 110, byteArrayOf(0xA7.toByte(), 180.toByte()))

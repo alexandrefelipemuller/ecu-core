@@ -2644,10 +2644,14 @@ class EcuClient(
     private suspend fun unlockSpeeduinoAntiTheft(originalRaw: Int?) {
         val state = readSpeeduinoAntiTheft()
         if (!state.locked) {
-            // RAM já destravada: queima mesmo assim, porque uma destrava anterior pode ter parado
-            // no burn e deixado a flash travada (voltaria a travar no próximo liga/desliga).
-            Logger.d(TAG, "Antifurto: ECU já destravada na RAM; só confirma o burn")
-            burnMegaSpeedAntiTheft("destravar (só burn)")
+            // Destrava anterior pode ter parado no burn: conclui só o que esta conexão gravou e não
+            // queimou. Sem pendência não grava nada.
+            if (writeLedger.pending().isNotEmpty()) {
+                Logger.d(TAG, "Antifurto: ECU já destravada na RAM; conclui o burn pendente")
+                burnConfigGuarded()
+            } else {
+                Logger.d(TAG, "Antifurto: ECU já destravada; nada a gravar")
+            }
             return
         }
         val original = try {
