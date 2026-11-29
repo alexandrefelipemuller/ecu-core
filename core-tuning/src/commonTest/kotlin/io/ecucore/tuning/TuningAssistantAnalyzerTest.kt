@@ -445,4 +445,25 @@ class TuningAssistantAnalyzerTest {
         assertEquals(40..80, cluster.loadRange)
         assertTrue(result.cellSuggestions.flatten().all { it != null })
     }
+
+    private val ms2Ve = ve(loadBins = listOf(200, 400, 700, 1000)).copy(loadScale = 0.1)
+    private val ms2Afr = afr(loadBins = listOf(200, 400, 700, 1000)).copy(loadScale = 0.1)
+
+    @Test
+    fun `MS2 tenths of kPa axis is matched in user units`() {
+        val r = analyze(steady(20, map = 69, afrValue = 16.0), ms2Ve, ms2Afr)
+        assertNotNull(r.cellSuggestions[2][0])
+        assertNull(r.cellSuggestions[0][0])
+        assertEquals(70..70, r.clusters.single().loadRange)
+    }
+
+    @Test
+    fun `MS2 fuelload and afrload1 win over MAP`() {
+        val target = ms2Afr.copy(values = listOf(listOf(147), listOf(130), listOf(147), listOf(147)))
+        val lines = listOf("timestamp,rpm,map,tps,afr,clt,fuelload,afrload1") +
+            steady(20, map = 69, afrValue = 14.0).map { "$it,38.2,38.2" }
+        val r = analyze(lines, ms2Ve, target, withHeader = false)
+        assertEquals(13.0, r.cellSuggestions[1][0]!!.meanAfrTarget, 1e-9)
+        assertNull(r.cellSuggestions[2][0])
+    }
 }

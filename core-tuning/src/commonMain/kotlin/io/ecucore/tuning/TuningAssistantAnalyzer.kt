@@ -30,7 +30,7 @@ object TuningAssistantAnalyzer {
 
         val hasRpm = columns.rpmIndex != null
         val hasAfr = columns.afrIndex != null
-        val hasLoad = if (loadType == VeTable.LoadType.MAP) columns.mapIndex != null else columns.tpsIndex != null
+        val hasLoad = columns.veLoadIndex(loadType) != null
         val hasAfrTarget = afrTable.loadType.name == loadType.name
 
         val signalStatus = AnalyzerSignalStatus(
@@ -74,7 +74,7 @@ object TuningAssistantAnalyzer {
 
             if (!signalStatus.isReady || timestamp == null || rpm == null || afr == null) continue
 
-            val loadValue = if (loadType == VeTable.LoadType.MAP) map else tps
+            val loadValue = columns.veLoadIndex(loadType)?.let { colsData.getOrNull(it)?.trim()?.toDoubleOrNull() }
             if (loadValue == null) continue
 
             if (clt != null && clt < settings.minCoolantC) continue
@@ -103,8 +103,9 @@ object TuningAssistantAnalyzer {
             }
 
             val rpmIndex = findNearestIndex(veTable.rpmBins, rpm)
-            val loadIndex = findNearestIndex(veTable.loadBins, loadValue)
-            val afrTarget = lookupAfrTarget(afrTable, rpm, loadValue, settings)
+            val loadIndex = findNearestIndex(veTable.loadBins, loadValue / veTable.loadScale)
+            val afrLoad = columns.afrLoadIndex?.let { colsData.getOrNull(it)?.trim()?.toDoubleOrNull() } ?: loadValue
+            val afrTarget = lookupAfrTarget(afrTable, rpm, afrLoad, settings)
             if (afrTarget == null) {
                 previousSample = SamplePoint(timestamp, rpm, map ?: 0.0, tps ?: 0.0)
                 continue
@@ -298,7 +299,7 @@ object TuningAssistantAnalyzer {
                 val avgDelta = deltas.average()
                 val avgHits = cells.mapNotNull { suggestions[it.row][it.col]?.hitCount }.average().roundToInt()
                 val rpmValues = cells.map { veTable.rpmBins[it.col] }
-                val loadValues = cells.map { veTable.loadBins[it.row] }
+                val loadValues = cells.map { (veTable.loadBins[it.row] * veTable.loadScale).roundToInt() }
                 val rpmRange = IntRange(rpmValues.minOrNull() ?: 0, rpmValues.maxOrNull() ?: 0)
                 val loadRange = IntRange(loadValues.minOrNull() ?: 0, loadValues.maxOrNull() ?: 0)
 
@@ -369,7 +370,7 @@ object TuningAssistantAnalyzer {
         settings: AnalyzerSettings
     ): Double? {
         val rpmIndex = findNearestIndex(afrTable.rpmBins, rpm)
-        val loadIndex = findNearestIndex(afrTable.loadBins, load)
+        val loadIndex = findNearestIndex(afrTable.loadBins, load / afrTable.loadScale)
         val raw = afrTable.values.getOrNull(loadIndex)?.getOrNull(rpmIndex) ?: return null
         val afrTarget = raw / 10.0
         if (afrTarget < settings.minAfr || afrTarget > settings.maxAfr) {
@@ -420,7 +421,15 @@ object TuningAssistantAnalyzer {
         val afrIndex = findHeaderIndex(headerLower, listOf("afr", "o2", "ego"))
         val cltIndex = findHeaderIndex(headerLower, listOf("coolantraw", "coolant", "clt", "coolant_c", "clt_c"))
 
+        // MS2/MS3 logam a carga que a ECU realmente usa em cada tabela. Em ITB/%baro ela difere muito do MAP
+        // (campo 2026-11: MAP 68 kPa com fuelload 38). O par de colunas identifica a família MS.
+        val fuelLoadIndex = findHeaderIndex(headerLower, listOf("fuelload"))
+        val afrLoadIndex = findHeaderIndex(headerLower, listOf("afrload1"))
+        val hasMsLoads = fuelLoadIndex != null && afrLoadIndex != null
+
         return LogColumns(
+            fuelLoadIndex = fuelLoadIndex.takeIf { hasMsLoads },
+            afrLoadIndex = afrLoadIndex.takeIf { hasMsLoads },
             timestampIndex = timestampIndex ?: 0,
             timestampHeader = timestampHeader,
             rpmIndex = rpmIndex,
@@ -494,8 +503,14 @@ object TuningAssistantAnalyzer {
         val mapIndex: Int?,
         val tpsIndex: Int?,
         val afrIndex: Int?,
-        val cltIndex: Int?
-    )
+        val cltIndex: Int?,
+        val fuelLoadIndex: Int?,
+        val afrLoadIndex: Int?,
+    ) {
+        /** Coluna com a carga do eixo da tabela VE. */
+        fun veLoadIndex(loadType: VeTable.LoadType): Int? =
+            fuelLoadIndex ?: if (loadType == VeTable.LoadType.MAP) mapIndex else tpsIndex
+    }
 
     private class CellAccumulator {
         var hitCount: Int = 0
