@@ -40,6 +40,7 @@ class EcuProtocol(
         // caber no buffer serial de 264 bytes do AVR, senão o firmware ignora o frame inteiro.
         private const val MAX_PAGE_WRITE_BLOCK = 240
         private const val PAGE_READ_CRC_RETRY_DELAY_MS = 40L
+        private const val PAGE_READ_TRUNCATED_RETRY_DELAY_MS = 300L
 
         // Response codes
         const val SERIAL_RC_OK = 0x00.toByte()
@@ -571,6 +572,21 @@ class EcuProtocol(
                     "readPage CRC mismatch page=${formatPageId(pageNum)} attempt=$attempt/$PAGE_READ_CRC_MAX_ATTEMPTS, repetindo: ${e.message}"
                 )
                 delay(PAGE_READ_CRC_RETRY_DELAY_MS)
+            } catch (e: ModernResponseReadException) {
+                // Cabeçalho (length) chegou mas o payload/CRC ficou pela metade: a ECU está viva e o
+                // frame foi truncado no link (achado de campo 2026-11, CH340 a 115200: "expected 252
+                // bytes, received 194"). Leitura é idempotente - descarta o resto, espera a ECU
+                // largar o frame e repete. Sem cabeçalho = ECU muda: não repete (custaria 5 s/tentativa).
+                if (e.stage == "length") throw e
+                attempt++
+                if (attempt >= PAGE_READ_CRC_MAX_ATTEMPTS) throw e
+                Logger.w(
+                    "EcuProtocol",
+                    "readPage frame truncado page=${formatPageId(pageNum)} attempt=$attempt/$PAGE_READ_CRC_MAX_ATTEMPTS, repetindo: ${e.message}"
+                )
+                runCatching { connection.clearInputBuffer() }
+                delay(PAGE_READ_TRUNCATED_RETRY_DELAY_MS)
+                runCatching { connection.clearInputBuffer() }
             }
         }
     }
@@ -1521,7 +1537,7 @@ class EcuProtocol(
     }
 
     class ModernResponseReadException(
-        private val stage: String,
+        val stage: String,
         private val cmd: Byte,
         private val expected: Int,
         cause: Exception

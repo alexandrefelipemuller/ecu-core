@@ -286,7 +286,7 @@ class ConfigManager(baseDir: File = defaultBaseDir()) {
      * baixados, usando a definição .ini ativa da ECU conectada para nomear/escalar cada campo.
      */
     fun exportSessionToMsq(definition: IniDefinition, pageBytes: Map<Int, ByteArray>): String {
-        val decoded = PageFieldCodec.decodeAllPages(definition, pageBytes)
+        val decoded = PageFieldCodec.decodeAllPagesForMsq(definition, pageBytes)
         return MsqCodec.encode(
             signature = definition.signature,
             firmwareInfo = definition.sourceName,

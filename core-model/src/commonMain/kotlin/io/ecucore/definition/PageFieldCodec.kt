@@ -31,7 +31,7 @@ object PageFieldCodec {
         context: ExpressionContext,
     ): List<DecodedField> {
         return definition.fields
-            .filter { it.page == page && it.offset != null }
+            .filter { it.page != null && definition.pageIdForIniPage(it.page) == page && it.offset != null }
             .mapNotNull { field -> decodeField(field, bytes, context) }
     }
 
@@ -40,6 +40,15 @@ object PageFieldCodec {
         ExpressionContext(definition, pageBytes).let { context ->
             pageBytes.keys.sorted().map { page -> page to decodePage(definition, page, pageBytes.getValue(page), context) }
         }
+
+    /**
+     * Como [decodeAllPages], mas numerando as páginas como o MSQ do TunerStudio (índice `page = N`
+     * do .ini) em vez do ID real da ECU - é o número que vai em `<page number="N">`.
+     */
+    fun decodeAllPagesForMsq(definition: IniDefinition, pageBytes: Map<Int, ByteArray>): List<Pair<Int, List<DecodedField>>> =
+        decodeAllPages(definition, pageBytes)
+            .map { (pageId, fields) -> definition.iniPageForPageId(pageId) to fields }
+            .sortedBy { it.first }
 
     /**
      * Applies every `<constant>` from a parsed [MsqDocument] onto the matching page bytes in
@@ -52,7 +61,7 @@ object PageFieldCodec {
         // escala dinâmica `{expr}`, que dependem do valor já gravado dos primeiros.
         for (dynamicPhase in listOf(false, true)) {
             doc.pages.forEach { msqPage ->
-                val bytes = pageBytes[msqPage.number] ?: return@forEach
+                val bytes = pageBytes[definition.pageIdForIniPage(msqPage.number)] ?: return@forEach
                 msqPage.constants.forEach { constant ->
                     val field = pickField(definition, msqPage.number, constant) ?: return@forEach
                     val isDynamic = field.scaleExpr != null || field.translateExpr != null
@@ -77,9 +86,10 @@ object PageFieldCodec {
 
     fun decodeField(field: IniFieldDefinition, bytes: ByteArray, context: ExpressionContext? = null): DecodedField? {
         val offset = field.offset ?: return null
+        val big = field.bigEndian
         return when (field.kind) {
             IniFieldKind.SCALAR -> {
-                val raw = readRaw(bytes, offset, field.dataType) ?: return null
+                val raw = readRaw(bytes, offset, field.dataType, big) ?: return null
                 DecodedField(field, FieldValue.Numeric(applyScale(raw, field, context)))
             }
 
@@ -87,14 +97,14 @@ object PageFieldCodec {
                 val shape = field.shape ?: return null
                 val size = typeSize(field.dataType)
                 val values = (0 until shape.totalSize).map { index ->
-                    val raw = readRaw(bytes, offset + index * size, field.dataType) ?: return null
+                    val raw = readRaw(bytes, offset + index * size, field.dataType, big) ?: return null
                     applyScale(raw, field, context)
                 }
                 DecodedField(field, FieldValue.Table(shape.rows, shape.columns, values))
             }
 
             IniFieldKind.BITS -> {
-                val raw = readRaw(bytes, offset, field.dataType)?.toInt() ?: return null
+                val raw = readRaw(bytes, offset, field.dataType, big)?.toInt() ?: return null
                 val lo = field.bitLow ?: 0
                 val hi = field.bitHigh ?: lo
                 val mask = (1 shl (hi - lo + 1)) - 1
@@ -113,17 +123,18 @@ object PageFieldCodec {
 
     fun encodeField(field: IniFieldDefinition, value: FieldValue, bytes: ByteArray, context: ExpressionContext? = null) {
         val offset = field.offset ?: return
+        val big = field.bigEndian
         when (field.kind) {
             IniFieldKind.SCALAR -> {
                 val numeric = (value as? FieldValue.Numeric)?.value ?: return
-                writeRaw(bytes, offset, field.dataType, unapplyScale(numeric, field, context))
+                writeRaw(bytes, offset, field.dataType, unapplyScale(numeric, field, context), big)
             }
 
             IniFieldKind.ARRAY -> {
                 val table = value as? FieldValue.Table ?: return
                 val size = typeSize(field.dataType)
                 table.values.forEachIndexed { index, entry ->
-                    writeRaw(bytes, offset + index * size, field.dataType, unapplyScale(entry, field, context))
+                    writeRaw(bytes, offset + index * size, field.dataType, unapplyScale(entry, field, context), big)
                 }
             }
 
@@ -138,10 +149,10 @@ object PageFieldCodec {
                     is FieldValue.Numeric -> value.value.roundToLong().toInt()
                     is FieldValue.Table -> return
                 }
-                val current = readRaw(bytes, offset, field.dataType)?.toInt() ?: 0
+                val current = readRaw(bytes, offset, field.dataType, big)?.toInt() ?: 0
                 val cleared = current and (mask shl lo).inv()
                 val updated = cleared or ((bitsValue and mask) shl lo)
-                writeRaw(bytes, offset, field.dataType, updated.toDouble())
+                writeRaw(bytes, offset, field.dataType, updated.toDouble(), big)
             }
 
             IniFieldKind.STRING, IniFieldKind.UNKNOWN -> Unit
@@ -171,35 +182,39 @@ object PageFieldCodec {
         else -> 1
     }
 
-    private fun readRaw(bytes: ByteArray, offset: Int, dataType: String): Long? {
+    private fun readRaw(bytes: ByteArray, offset: Int, dataType: String, bigEndian: Boolean = false): Long? {
         val size = typeSize(dataType)
         if (offset < 0 || offset + size > bytes.size) return null
+        // Monta o valor sem sinal respeitando a ordem de bytes do .ini (`endianness`).
+        fun unsigned(n: Int): Long = (0 until n).fold(0L) { acc, i ->
+            val byte = bytes[offset + i].toLong() and 0xFF
+            acc or (byte shl (8 * if (bigEndian) n - 1 - i else i))
+        }
         return when (dataType.trim().uppercase()) {
             "U08" -> bytes[offset].toLong() and 0xFF
             "S08" -> bytes[offset].toLong()
-            "U16" -> (bytes[offset].toLong() and 0xFF) or ((bytes[offset + 1].toLong() and 0xFF) shl 8)
-            "S16" -> (((bytes[offset].toInt() and 0xFF) or (bytes[offset + 1].toInt() shl 8))).toShort().toLong()
-            "U32" -> (0 until 4).fold(0L) { acc, i -> acc or ((bytes[offset + i].toLong() and 0xFF) shl (8 * i)) }
-            "S32" -> {
-                var acc = 0L
-                for (i in 0 until 4) acc = acc or ((bytes[offset + i].toLong() and 0xFF) shl (8 * i))
-                acc.toInt().toLong()
-            }
+            "U16" -> unsigned(2)
+            "S16" -> unsigned(2).toShort().toLong()
+            "U32" -> unsigned(4)
+            "S32" -> unsigned(4).toInt().toLong()
             else -> bytes[offset].toLong() and 0xFF
         }
     }
 
-    private fun writeRaw(bytes: ByteArray, offset: Int, dataType: String, value: Double) {
+    private fun writeRaw(bytes: ByteArray, offset: Int, dataType: String, value: Double, bigEndian: Boolean = false) {
         val size = typeSize(dataType)
         if (offset < 0 || offset + size > bytes.size) return
         val intValue = value.roundToLong()
+        fun put(n: Int) {
+            for (i in 0 until n) {
+                val shift = 8 * if (bigEndian) n - 1 - i else i
+                bytes[offset + i] = ((intValue shr shift) and 0xFF).toByte()
+            }
+        }
         when (dataType.trim().uppercase()) {
             "U08", "S08" -> bytes[offset] = (intValue and 0xFF).toByte()
-            "U16", "S16" -> {
-                bytes[offset] = (intValue and 0xFF).toByte()
-                bytes[offset + 1] = ((intValue shr 8) and 0xFF).toByte()
-            }
-            "U32", "S32" -> for (i in 0 until 4) bytes[offset + i] = ((intValue shr (8 * i)) and 0xFF).toByte()
+            "U16", "S16" -> put(2)
+            "U32", "S32" -> put(4)
             else -> bytes[offset] = (intValue and 0xFF).toByte()
         }
     }
@@ -230,9 +245,10 @@ class ExpressionContext(private val definition: IniDefinition, private val pageB
 
     private fun resolve(name: String, depth: Int): Double? {
         definition.expressionVariables[name]?.let { return evaluate(it, depth + 1) }
-        val field = definition.fields.firstOrNull { it.name == name && it.page != null && pageBytes.containsKey(it.page) }
-            ?: return null
-        val bytes = pageBytes.getValue(field.page!!)
+        val field = definition.fields.firstOrNull {
+            it.name == name && it.page != null && pageBytes.containsKey(definition.pageIdForIniPage(it.page))
+        } ?: return null
+        val bytes = pageBytes.getValue(definition.pageIdForIniPage(field.page!!))
         val decoded = PageFieldCodec.decodeField(field, bytes, this) ?: return null
         return when (val value = decoded.value) {
             is FieldValue.Numeric -> value.value

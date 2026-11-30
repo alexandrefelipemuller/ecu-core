@@ -42,6 +42,8 @@ data class IniFieldDefinition(
     val section: String,
     val page: Int? = null,
     val rawDefinition: String,
+    /** `endianness = big` do .ini (MS2/MS3): U16/S16/U32/S32 são lidos/gravados big-endian. */
+    val bigEndian: Boolean = false,
 )
 
 data class IniTableDefinition(
@@ -83,7 +85,22 @@ data class IniDefinition(
     val fields: List<IniFieldDefinition> = emptyList(),
     /** Variáveis de expressão `nome = { expr }` (ex.: fuelLoadRes), referenciáveis por escalas dinâmicas. */
     val expressionVariables: Map<String, String> = emptyMap(),
-)
+    /** `endianness = big` do .ini (MS2/MS3); Speeduino/rusEFI são little-endian. */
+    val bigEndian: Boolean = false,
+) {
+    /**
+     * `page = N` no .ini é o ÍNDICE (1-based) da página; os bytes baixados da ECU são
+     * indexados pelo ID real (`pageIdentifier`, ex.: 0x0A na MS2). Sem identificador, vale o próprio N.
+     */
+    fun pageIdForIniPage(iniPage: Int): Int =
+        pageDefinitions.getOrNull(iniPage - 1)?.resolvedId ?: iniPage
+
+    /** Inverso de [pageIdForIniPage]: número `<page number>` do MSQ (TunerStudio) para um ID de página. */
+    fun iniPageForPageId(pageId: Int): Int {
+        val index = pageDefinitions.indexOfFirst { it.resolvedId == pageId }
+        return if (index >= 0) index + 1 else pageId
+    }
+}
 
 data class IniCatalogEntry(
     val id: String,
