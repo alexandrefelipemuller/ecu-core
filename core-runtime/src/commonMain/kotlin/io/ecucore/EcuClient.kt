@@ -1771,7 +1771,7 @@ class EcuClient(
     /**
      * Grava calibração de pressão (MAP/Baro/EMAP) em Page 1 + burn.
      */
-    override suspend fun writePressureCalibration(calibration: PressureCalibration, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writePressureCalibration(calibration: PressureCalibration, burn: Boolean) = withEcuIo {
         ensureWritable("writePressureCalibration")
         requireSpeeduinoLayout("writePressureCalibration")
         requireModernPageLayout("writePressureCalibration")
@@ -1813,7 +1813,7 @@ class EcuClient(
     /**
      * Grava calibração de TPS em Page 1 + burn.
      */
-    override suspend fun writeTpsCalibration(calibration: TpsCalibration, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writeTpsCalibration(calibration: TpsCalibration, burn: Boolean) = withEcuIo {
         ensureWritable("writeTpsCalibration")
         if (isMs2TpsCalibrationFamily()) {
             val ms2Calibration = calibration.copy(adcMax = TpsCalibration.ADC_MAX_10BIT)
@@ -1826,7 +1826,7 @@ class EcuClient(
                 ),
                 "TPS Calibration (MS2)",
             )
-            return@withContext
+            return@withEcuIo
         }
         requireSpeeduinoLayout("writeTpsCalibration")
         requireModernPageLayout("writeTpsCalibration")
@@ -1866,7 +1866,7 @@ class EcuClient(
      * Só o trecho dos campos de sensores genéricos (662..773) vai pro fio - o resto da página
      * (idle, flex, ...) nunca é reenviado, então um byte lido errado ali não tem como ser gravado.
      */
-    override suspend fun writeMs3GenericSensor(config: Ms3GenericSensorConfig, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writeMs3GenericSensor(config: Ms3GenericSensorConfig, burn: Boolean) = withEcuIo {
         ensureWritable("writeMs3GenericSensor")
         val signature = requireMs3Signature("writeMs3GenericSensor")
         val generation = Ms3GenericSensors.generationFor(signature)
@@ -1932,7 +1932,7 @@ class EcuClient(
      * Grava as configurações de marcha lenta no Speeduino: lê a página 6, troca só os campos de marcha lenta
      * e grava a página uma vez (as demais páginas não são tocadas).
      */
-    override suspend fun writeIdleControlSettings(settings: IdleControlSettings, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writeIdleControlSettings(settings: IdleControlSettings, burn: Boolean) = withEcuIo {
         ensureWritable("writeIdleControlSettings")
         requireIdleSupported("writeIdleControlSettings")
         val layout = idleLayout()
@@ -2290,6 +2290,11 @@ class EcuClient(
 
     override suspend fun writeIniCurve(name: String, values: List<Double>) {
         ensureWritable("writeIniCurve")
+        withEcuIo { writeIniCurveUnlocked(name, values) }
+    }
+
+    private suspend fun writeIniCurveUnlocked(name: String, values: List<Double>) {
+        ensureWritable("writeIniCurve")
         val spec = curveSpec(name)
         val c = iniCurve(spec)
         require(values.size == c.count) { "${spec.label}: esperado ${c.count} pontos, recebido ${values.size}" }
@@ -2329,6 +2334,11 @@ class EcuClient(
     }
 
     override suspend fun writeMegaSpeedConfigField(field: String, value: Double) {
+        ensureWritable("writeMegaSpeedConfigField")
+        withEcuIo { writeMegaSpeedConfigFieldUnlocked(field, value) }
+    }
+
+    private suspend fun writeMegaSpeedConfigFieldUnlocked(field: String, value: Double) {
         ensureWritable("writeMegaSpeedConfigField")
         requireMegaSpeedForFieldAccess()
         invalidateConfigPageCache() // lê o valor atual direto da ECU antes de decidir o que gravar
@@ -2798,6 +2808,11 @@ class EcuClient(
      */
     override suspend fun writeEngineProtectionConfig(config: EngineProtectionConfig, burn: Boolean) {
         ensureWritable("writeEngineProtectionConfig")
+        withEcuIo { writeEngineProtectionConfigUnlocked(config, burn) }
+    }
+
+    private suspend fun writeEngineProtectionConfigUnlocked(config: EngineProtectionConfig, burn: Boolean) {
+        ensureWritable("writeEngineProtectionConfig")
         requireSpeeduinoLayout("writeEngineProtectionConfig")
         ConfigValidator.requireValid(ConfigValidator.validateEngineProtection(config))
         if (firmwareInfo?.family == EcuFamily.RUSEFI) {
@@ -2864,6 +2879,11 @@ class EcuClient(
      */
     override suspend fun writeClosedLoopCorrectionConfig(config: ClosedLoopCorrectionConfig, burn: Boolean) {
         ensureWritable("writeClosedLoopCorrectionConfig")
+        withEcuIo { writeClosedLoopCorrectionConfigUnlocked(config, burn) }
+    }
+
+    private suspend fun writeClosedLoopCorrectionConfigUnlocked(config: ClosedLoopCorrectionConfig, burn: Boolean) {
+        ensureWritable("writeClosedLoopCorrectionConfig")
         val era = firmwareInfo?.era ?: FirmwareEra.MODERN_2025
         if (!ClosedLoopCorrectionMapper.isSupported(era)) {
             throw UnsupportedOperationException("Correcoes AFR/O2 requerem firmware Speeduino moderno")
@@ -2905,6 +2925,11 @@ class EcuClient(
      * Grava Trigger Settings (Page 4) + Burn
      */
     override suspend fun writeTriggerSettings(settings: TriggerSettings, burn: Boolean) {
+        ensureWritable("writeTriggerSettings")
+        withEcuIo { writeTriggerSettingsUnlocked(settings, burn) }
+    }
+
+    private suspend fun writeTriggerSettingsUnlocked(settings: TriggerSettings, burn: Boolean) {
         ensureWritable("writeTriggerSettings")
         if (firmwareInfo?.family == EcuFamily.SPEEDUINO) requireModernPageLayout("writeTriggerSettings")
         if (firmwareInfo?.family == EcuFamily.RUSEFI) {
@@ -2961,7 +2986,7 @@ class EcuClient(
     /**
      * Grava configuração do Secondary Serial (Page 9, offset 0) + Burn
      */
-    override suspend fun writeSecondarySerialConfig(config: SecondarySerialConfig, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writeSecondarySerialConfig(config: SecondarySerialConfig, burn: Boolean) = withEcuIo {
         ensureWritable("writeSecondarySerialConfig")
         requireSpeeduinoLayout("writeSecondarySerialConfig")
         requireModernPageLayout("writeSecondarySerialConfig")
@@ -3153,6 +3178,11 @@ class EcuClient(
      * Grava Engine Constants (Page 1 - 128 bytes) + Burn
      */
     override suspend fun writeEngineConstants(engineConstants: EngineConstants) {
+        ensureWritable("writeEngineConstants")
+        withEcuIo { writeEngineConstantsUnlocked(engineConstants) }
+    }
+
+    private suspend fun writeEngineConstantsUnlocked(engineConstants: EngineConstants) {
         ensureWritable("writeEngineConstants")
         if (firmwareInfo?.family == EcuFamily.RUSEFI) {
             throw UnsupportedOperationException("rusEFI Engine Constants are not mapped in this version")
@@ -3720,6 +3750,11 @@ class EcuClient(
      */
     override suspend fun writeVeTable(veTable: VeTable, mapIndex: Int) {
         ensureWritable("writeVeTable")
+        withEcuIo { writeVeTableUnlocked(veTable, mapIndex) }
+    }
+
+    private suspend fun writeVeTableUnlocked(veTable: VeTable, mapIndex: Int) {
+        ensureWritable("writeVeTable")
         if (firmwareInfo?.family == EcuFamily.MS2 || firmwareInfo?.family == EcuFamily.MEGASPEED) {
             writeMs2VeTable(veTable)
             return
@@ -3770,6 +3805,11 @@ class EcuClient(
      */
     override suspend fun writeIgnitionTable(ignitionTable: IgnitionTable, mapIndex: Int) {
         ensureWritable("writeIgnitionTable")
+        withEcuIo { writeIgnitionTableUnlocked(ignitionTable, mapIndex) }
+    }
+
+    private suspend fun writeIgnitionTableUnlocked(ignitionTable: IgnitionTable, mapIndex: Int) {
+        ensureWritable("writeIgnitionTable")
         if (firmwareInfo?.family == EcuFamily.MS2 || firmwareInfo?.family == EcuFamily.MEGASPEED) {
             writeMs2IgnitionTable(ignitionTable)
             return
@@ -3813,6 +3853,11 @@ class EcuClient(
      * Grava Dwell Table (Page 12 - 192 bytes) + Burn
      */
     override suspend fun writeDwellTable(dwellTable: DwellTable) {
+        ensureWritable("writeDwellTable")
+        withEcuIo { writeDwellTableUnlocked(dwellTable) }
+    }
+
+    private suspend fun writeDwellTableUnlocked(dwellTable: DwellTable) {
         ensureWritable("writeDwellTable")
         if (firmwareInfo?.family != EcuFamily.SPEEDUINO) {
             throw UnsupportedOperationException("Dwell Table only supported on Speeduino")
@@ -4178,6 +4223,11 @@ class EcuClient(
      * @throws IllegalStateException if not connected
      */
     override suspend fun writeAfrTable(afrTable: AfrTable) {
+        ensureWritable("writeAfrTable")
+        withEcuIo { writeAfrTableUnlocked(afrTable) }
+    }
+
+    private suspend fun writeAfrTableUnlocked(afrTable: AfrTable) {
         ensureWritable("writeAfrTable")
         if (firmwareInfo?.family == EcuFamily.MS2 || firmwareInfo?.family == EcuFamily.MEGASPEED) {
             writeMs2AfrTable(afrTable)
