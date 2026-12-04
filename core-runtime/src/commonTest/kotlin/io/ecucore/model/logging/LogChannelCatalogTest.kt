@@ -50,6 +50,38 @@ class LogChannelCatalogTest {
         assertTrue(others.size <= speeduino202501Channels.size / 10, "Em OTHER: $others")
     }
 
+    @Test
+    fun canaisRusefiPrincipaisTemRotulo() {
+        val cases = mapOf(
+            "RPMValue" to "rpm", "TPSValue" to "tps", "MAPValue" to "map", "AFRValue" to "afr",
+            "lambdaValue" to "lambda", "targetLambda" to "lambda_target", "veValue" to "ve",
+            "VBatt" to "battery", "vehicleSpeedKph" to "speed", "intake" to "iat",
+            "actualLastInjection" to "pulse_width", "boostControlTarget" to "boost_target",
+        )
+        cases.forEach { (name, key) -> assertEquals(key, LogChannelCatalog.classify(name).labelKey, name) }
+    }
+
+    @Test
+    fun poucosCanaisRusefiFicamEmOutros() {
+        val others = rusefiChannels.filter { LogChannelCatalog.classify(it).category == LogChannelCategory.OTHER }
+        assertTrue(others.size <= rusefiChannels.size / 10, "Em OTHER: $others")
+        assertEquals(LogChannelCategory.STATUS, LogChannelCatalog.classify("recentErrorCode3").category)
+        assertEquals(LogChannelCategory.SENSORS, LogChannelCatalog.classify("rawAnalogInput2").category)
+        assertEquals(LogChannelCategory.TEMPERATURES, LogChannelCatalog.classify("egt4").category)
+    }
+
+    private val rusefiChannels = (
+        "internalVref internalVbat rawMaf mafMeasured stopEngineCode wallFuelAmount revolutionCounterSinceStart " +
+            "canReadCounter currentIgnitionMode coilDutyCycle etb1DutyCycle totalFuelConsumption tuneCrc16 " +
+            "detectedGear tcuDesiredGear wastegatePositionSensor warningCounter lastErrorCode recentErrorCode1 " +
+            "egt1 egt8 rawIat rawFuelLevel gyroYaw mafEstimate rawMap fallbackMap instantMAPValue starterState " +
+            "alternatorStatus_output etbStatus_error ISSValue rawAnalogInput1 gppwmOutput1 rawBattery " +
+            "engineRunTime distanceTraveled fastAdcErrorCount hp torque sd_error running_fuel stoichiometricRatio " +
+            "tcuCurrentGear torqueConverterDuty luaTargetAdd hellenBoardId brakePedalState trgtriggerStateIndex " +
+            "camResyncCounter etb1state wb1heaterDuty stftLearningState1 m_knockCyl1 vvtPositionB1I " +
+            "ignitionAdvanceCyl1 injectorDiagnostic1 oilTemp idlePositionSensor"
+        ).split(" ")
+
     private val speeduino202501Channels = (
         "accelEnrich advance advance1 advance2 afr afr2 afrTarget airConCompressor airConStatus airCorrection " +
             "ase ASECurr auxin_gauge0 auxin_gauge15 baro baroCorrection batCorrection batteryVoltage boostCutFuel " +
