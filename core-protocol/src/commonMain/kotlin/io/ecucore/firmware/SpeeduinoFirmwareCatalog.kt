@@ -28,6 +28,31 @@ object SpeeduinoFirmwareCatalog {
     fun releaseNotesUrl(version: String): String =
         "https://api.github.com/repos/noisymime/speeduino/releases/tags/${requireVersion(version)}"
 
+    /** Índice dos base tunes oficiais (JSON: provider, make, type, displayName, filename, description, board). */
+    const val BASE_TUNE_INDEX_URL = "https://github.com/speeduino/Tunes/raw/main/index.json"
+
+    /**
+     * URLs candidatas de um base tune, na ordem a tentar: primeiro o branch da versão principal
+     * do firmware (ex.: "202501.4" → "202501"), depois `main` — mesma regra do SpeedyLoader.
+     */
+    fun baseTuneUrls(firmwareVersion: String?, make: String, filename: String): List<String> {
+        val path = "${encodePathSegment(make)}/${encodePathSegment(filename)}"
+        val major = firmwareVersion?.substringBefore('.')?.takeIf { v -> v.isNotBlank() && v.all { it.isDigit() } }
+        return listOfNotNull(
+            major?.let { "https://github.com/speeduino/Tunes/raw/$it/$path" },
+            "https://github.com/speeduino/Tunes/raw/main/$path",
+        )
+    }
+
+    private fun encodePathSegment(segment: String): String {
+        require(segment.isNotBlank() && segment != "." && segment != "..") { "Segmento inválido: '$segment'" }
+        return segment.encodeToByteArray().joinToString("") { byte ->
+            val c = (byte.toInt() and 0xFF).toChar()
+            if (c.isLetterOrDigit() && c.code < 128 || c in "-._~") c.toString()
+            else "%" + (byte.toInt() and 0xFF).toString(16).uppercase().padStart(2, '0')
+        }
+    }
+
     /**
      * Builds de "master" mudam sem trocar o nome; não podem ser reaproveitadas do cache
      * (o SpeedyLoader sempre baixa de novo).

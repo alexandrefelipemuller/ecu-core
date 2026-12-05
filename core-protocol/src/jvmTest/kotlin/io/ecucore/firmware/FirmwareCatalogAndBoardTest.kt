@@ -47,6 +47,22 @@ class FirmwareCatalogAndBoardTest {
     }
 
     @Test
+    fun `urls de base tune tentam o branch da versao e depois main`() {
+        assertEquals(
+            listOf(
+                "https://github.com/speeduino/Tunes/raw/202501/Mazda/MX5%20NA%201.6.msq",
+                "https://github.com/speeduino/Tunes/raw/main/Mazda/MX5%20NA%201.6.msq",
+            ),
+            SpeeduinoFirmwareCatalog.baseTuneUrls("202501.4", "Mazda", "MX5 NA 1.6.msq"),
+        )
+        assertEquals(
+            listOf("https://github.com/speeduino/Tunes/raw/main/VW/a.msq"),
+            SpeeduinoFirmwareCatalog.baseTuneUrls("master", "VW", "a.msq"),
+        )
+        assertFailsWith<IllegalArgumentException> { SpeeduinoFirmwareCatalog.baseTuneUrls(null, "..", "a.msq") }
+    }
+
+    @Test
     fun `lista de versoes ignora vazios e duplicatas`() {
         assertEquals(
             listOf("202501.4", "202402", "master"),
