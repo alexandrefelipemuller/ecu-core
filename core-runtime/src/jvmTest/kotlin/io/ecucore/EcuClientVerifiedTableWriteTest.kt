@@ -84,6 +84,29 @@ class EcuClientVerifiedTableWriteTest {
     }
 
     @Test
+    fun `read-back desalinhado e relido e nao desfaz a gravacao`() = runBlocking {
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 37, shiftedReadsAfterWrite = 1)
+        val client = newClient(ecu)
+        val anomalies = mutableListOf<PageWriteAnomaly>()
+        client.pageWriteAnomalyListener = { anomalies += it }
+        client.connect()
+        val metadata = client.getTableDefinitions()!!.veTable
+        ecu.load(metadata.page, metadata.offset, TableDomainFacade.prepareVeWrite(metadata, veTable(40)).data)
+
+        // Valores variados: com tabela constante o deslocamento não aparece no read-back.
+        val edited = veTable(40).let { t -> t.copy(values = t.values.mapIndexed { r, row -> row.mapIndexed { c, _ -> 20 + r * 4 + c } }) }
+        client.writeVeTable(edited, 1)
+
+        val expected = TableDomainFacade.prepareVeWrite(metadata, edited).data
+        assertContentEquals(expected, ecu.read(metadata.page, metadata.offset, expected.size))
+        assertEquals(1, ecu.burns, "releitura confirmou: segue para o burn")
+        val anomaly = anomalies.single()
+        assertTrue(anomaly.recovered)
+        assertEquals(1, anomaly.pass, "sem regravar: a releitura resolveu no mesmo passe")
+        assertEquals(5, anomaly.shiftHint)
+    }
+
+    @Test
     fun `gravacao limpa nao emite anomalia`() = runBlocking {
         val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 37)
         val client = newClient(ecu)
@@ -241,6 +264,65 @@ class EcuClientVerifiedTableWriteTest {
     }
 
 
+    @Test
+    fun `preautorizacao pede as confirmacoes antes e a gravacao nao pergunta de novo`() = runBlocking {
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 37)
+        val client = newClient(ecu)
+        client.connect()
+        val metadata = client.getTableDefinitions()!!.veTable
+        ecu.load(metadata.page, metadata.offset, TableDomainFacade.prepareVeWrite(metadata, veTable(40)).data)
+        var tableAsks = 0
+        var writeAsks = 0
+        client.tableChangeGuard = { tableAsks++; true }
+        client.writeGuard = { writeAsks++; true }
+
+        client.preauthorizeWrite("writeVeTable", io.ecucore.model.TableChangeKind.VE, veTable(90).values, 1)
+        assertEquals(1, tableAsks)
+        assertEquals(1, writeAsks)
+
+        client.writeVeTable(veTable(90), 1)
+
+        assertEquals(1, tableAsks, "gravação não pode perguntar mudança grande de novo")
+        assertEquals(1, writeAsks, "gravação/burn não podem pedir o aviso de novo")
+        assertEquals(1, ecu.burns)
+    }
+
+    @Test
+    fun `preautorizacao recusada nao grava nada`() = runBlocking {
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 37)
+        val client = newClient(ecu)
+        client.connect()
+        val metadata = client.getTableDefinitions()!!.veTable
+        val original = TableDomainFacade.prepareVeWrite(metadata, veTable(40)).data
+        ecu.load(metadata.page, metadata.offset, original)
+        client.tableChangeGuard = { false }
+
+        assertFailsWith<TableChangeRejectedException> {
+            client.preauthorizeWrite("writeVeTable", io.ecucore.model.TableChangeKind.VE, veTable(90).values, 1)
+        }
+
+        assertContentEquals(original, ecu.read(metadata.page, metadata.offset, original.size))
+        assertEquals(0, ecu.burns)
+    }
+
+    @Test
+    fun `aprovacao de mudanca grande vale so para a mesma tabela`() = runBlocking {
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 37)
+        val client = newClient(ecu)
+        client.connect()
+        val metadata = client.getTableDefinitions()!!.veTable
+        ecu.load(metadata.page, metadata.offset, TableDomainFacade.prepareVeWrite(metadata, veTable(40)).data)
+        var tableAsks = 0
+        client.tableChangeGuard = { tableAsks++; tableAsks == 1 }
+
+        client.preauthorizeWrite("writeVeTable", io.ecucore.model.TableChangeKind.VE, veTable(90).values, 1)
+
+        // Outra tabela (valores diferentes) não herda a aprovação: pergunta de novo e aqui é recusada.
+        assertFailsWith<TableChangeRejectedException> { client.writeVeTable(veTable(100), 1) }
+        assertEquals(2, tableAsks)
+        assertEquals(0, ecu.burns)
+    }
+
     // ---- P0: restauração/backup de páginas e integridade ao redor do burn -------------------------
 
     private fun restoreImage(fill: Int) = ByteArray(128) { fill.toByte() }
@@ -283,6 +365,35 @@ class EcuClientVerifiedTableWriteTest {
         assertFailsWith<PageWriteVerificationException> { client.writeRawPageWithoutBurn(4, restoreImage(7)) }
         assertFailsWith<PageWriteVerificationException> { client.writeRawPageChunkedWithoutBurn(4, restoreImage(7), 32, 0) }
         assertEquals(0, ecu.burns)
+    }
+
+    @Test
+    fun `restauracao da AFR de 288 bytes cabe no buffer do AVR e confere`() = runBlocking {
+        // Campo 2026-11 (v1.7.0, Bluetooth, 202501): a página 5 ia num único 'M' de ~300 bytes,
+        // o AVR ignorava e o read-back dava 288/288 bytes divergentes nas 3 tentativas.
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 0, maxFrameBytes = 264)
+        ecu.load(5, 0, ByteArray(288) { 100 })
+        val client = newClient(ecu)
+        client.connect()
+        val image = ByteArray(288) { 147.toByte() }
+
+        client.writeRawPageWithoutBurn(5, image)
+
+        assertContentEquals(image, ecu.read(5, 0, 288))
+        assertTrue(ecu.maxWriteFrame <= 264, "frame de ${ecu.maxWriteFrame} bytes")
+    }
+
+    @Test
+    fun `passe ignorado inteiro pela ECU repete com blocos menores`() = runBlocking {
+        // ECU que só aceita frames de até 32 bytes de dados (32 + 6 + envelope 7 = 45).
+        val ecu = FakeEcuMemory(rejectWriteNumber = null, corruptOffsetOnReject = 0, maxFrameBytes = 45)
+        val client = newClient(ecu)
+        client.connect()
+        val image = ByteArray(128) { (it + 1).toByte() }
+
+        client.writeRawPageWithoutBurn(4, image)
+
+        assertContentEquals(image, ecu.read(4, 0, 128))
     }
 
     @Test
@@ -482,6 +593,10 @@ class EcuClientVerifiedTableWriteTest {
         private val corruptOnBurn: Boolean = false,
         /** Depois do burn a ECU não responde mais a leituras de página (rejeita com erro). */
         private val failReadsAfterBurn: Boolean = false,
+        /** Buffer serial do AVR: frame 'M' maior que isso é ignorado inteiro (mas ainda responde OK). */
+        private val maxFrameBytes: Int? = null,
+        /** Leituras 'p' desalinhadas (5 bytes de lixo antes do quadro) logo após a 1ª gravação. */
+        private var shiftedReadsAfterWrite: Int = 0,
     ) : IEcuConnection {
         private val pages = mutableMapOf<Int, ByteArray>()
         private val handshake = mutableMapOf(
@@ -499,6 +614,9 @@ class EcuClientVerifiedTableWriteTest {
         private var connected = false
         private var writes = 0
         var burns = 0
+            private set
+        /** Maior frame 'M' recebido (bytes, com envelope). */
+        var maxWriteFrame = 0
             private set
         /** Páginas queimadas com 'b', na ordem em que chegaram. */
         val burnedPages = mutableListOf<Int>()
@@ -522,8 +640,20 @@ class EcuClientVerifiedTableWriteTest {
             when (command) {
                 'p'.code.toByte() ->
                     if (failReadsAfterBurn && burns > 0) pending += rc(0x83)
-                    else pending += ModernEnvelopeFake.framedResponse(read(p[1].toInt() and 0xFF, u16(2), u16(4)))
+                    else {
+                        val bytes = read(p[1].toInt() and 0xFF, u16(2), u16(4))
+                        val served = if (shiftedReadsAfterWrite > 0 && writes > 0 && bytes.size > 16) {
+                            shiftedReadsAfterWrite--
+                            (ByteArray(5) { 0x55 } + bytes).copyOf(bytes.size)
+                        } else bytes
+                        pending += ModernEnvelopeFake.framedResponse(served)
+                    }
                 'M'.code.toByte() -> {
+                    maxWriteFrame = maxOf(maxWriteFrame, data.size)
+                    if (maxFrameBytes != null && data.size > maxFrameBytes) {
+                        pending += rc(0x00)
+                        return
+                    }
                     val pageNum = p[1].toInt() and 0xFF
                     val offset = u16(2)
                     val length = u16(4)

@@ -37,6 +37,7 @@ data class LogCompareResult(
     val beforeSummary: LogSummaryMetrics,
     val afterSummary: LogSummaryMetrics,
     val cells: List<List<LogCellComparison>>,
+    val loadScale: Double = 1.0,
 )
 
 class LogCompareException(
@@ -63,6 +64,8 @@ class BeforeAfterLogComparator {
         afrTolerance: Double = DEFAULT_AFR_TOLERANCE,
         minAfr: Double = PLAUSIBLE_AFR_MIN,
         maxAfr: Double = PLAUSIBLE_AFR_MAX,
+        /** Unidade de usuário = loadBins * loadScale (MS2 = 0.1 kPa). */
+        loadScale: Double = 1.0,
     ): LogCompareResult {
         require(rpmBins.isNotEmpty() && loadBins.isNotEmpty()) { "No axes available" }
 
@@ -77,8 +80,8 @@ class BeforeAfterLogComparator {
         val beforeBuckets = List(rows) { List(cols) { CellBucket() } }
         val afterBuckets = List(rows) { List(cols) { CellBucket() } }
 
-        fillBuckets(beforeLog.samples, beforeBuckets, rpmBins, loadBins)
-        fillBuckets(afterLog.samples, afterBuckets, rpmBins, loadBins)
+        fillBuckets(beforeLog.samples, beforeBuckets, rpmBins, loadBins, loadScale)
+        fillBuckets(afterLog.samples, afterBuckets, rpmBins, loadBins, loadScale)
 
         val beforeSummary = buildSummary(beforeLog.samples, beforeBuckets, minHitsPerCell)
         val afterSummary = buildSummary(afterLog.samples, afterBuckets, minHitsPerCell)
@@ -112,6 +115,7 @@ class BeforeAfterLogComparator {
             loadLabel = if (beforeLog.loadType == VeTable.LoadType.MAP) "kPa" else "%",
             rpmBins = rpmBins,
             loadBins = loadBins,
+            loadScale = loadScale,
             beforeSummary = beforeSummary,
             afterSummary = afterSummary,
             cells = cells,
@@ -140,7 +144,7 @@ class BeforeAfterLogComparator {
                 columns.tpsIndex != null -> VeTable.LoadType.TPS
                 else -> throw LogCompareException(LogCompareReason.MISSING_LOAD_CHANNEL)
             }
-            val loadIndex = (if (loadType == VeTable.LoadType.MAP) columns.mapIndex else columns.tpsIndex)
+            val loadIndex = (columns.fuelLoadIndex ?: if (loadType == VeTable.LoadType.MAP) columns.mapIndex else columns.tpsIndex)
                 ?: throw LogCompareException(LogCompareReason.MISSING_LOAD_CHANNEL)
 
             val samples = mutableListOf<CompareLogSample>()
@@ -170,9 +174,10 @@ class BeforeAfterLogComparator {
         buckets: List<List<CellBucket>>,
         rpmBins: List<Int>,
         loadBins: List<Int>,
+        loadScale: Double,
     ) {
         samples.forEach { sample ->
-            val row = nearestIndex(loadBins, sample.load)
+            val row = nearestIndex(loadBins, sample.load / loadScale)
             val col = nearestIndex(rpmBins, sample.rpm)
             val bucket = buckets[row][col]
             bucket.samples += 1
@@ -202,12 +207,14 @@ class BeforeAfterLogComparator {
         val rpmIndex = findHeaderIndex(normalized, listOf("rpm"))
         val mapIndex = findHeaderIndex(normalized, listOf("map", "mapkpa", "map_kpa"))
         val tpsIndex = findHeaderIndex(normalized, listOf("tps", "throttle"))
+        // Eixo da VE na família MS é `fuelload` (difere do MAP em ITB/%baro); ver TuningAssistantAnalyzer.
+        val fuelLoad = normalized.indexOf("fuelload").takeIf { it >= 0 && "afrload1" in normalized }
         val afrTargetIndex = findHeaderIndex(
             normalized,
-            listOf("afr_target", "afrtarget", "targetafr", "target_afr", "ego_target", "o2target", "lambda_target")
+            listOf("afr_target", "afrtarget", "targetafr", "target_afr", "ego_target", "o2target", "lambda_target", "afrtgt1", "afrtgt")
         )
         val afrIndex = findAfrMeasuredIndex(normalized, afrTargetIndex)
-        return LogColumns(rpmIndex, mapIndex, tpsIndex, afrIndex, afrTargetIndex)
+        return LogColumns(rpmIndex, mapIndex, tpsIndex, afrIndex, afrTargetIndex, fuelLoad)
     }
 
     private fun findHeaderIndex(headers: List<String>, candidates: List<String>): Int? {
@@ -251,6 +258,7 @@ class BeforeAfterLogComparator {
         val tpsIndex: Int?,
         val afrIndex: Int?,
         val afrTargetIndex: Int?,
+        val fuelLoadIndex: Int?,
     )
 
     private data class ParsedComparableLog(

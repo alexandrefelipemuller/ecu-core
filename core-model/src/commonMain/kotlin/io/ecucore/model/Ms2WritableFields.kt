@@ -65,6 +65,16 @@ object Ms2WritableFields {
     /** Página 0x05 do .ini. */
     const val PWMIDLE_OPEN_STEPS = "pwmidle_open_steps"
     const val PWMIDLE_CLOSED_STEPS = "pwmidle_closed_steps"
+    // Malha fechada da lenta: condições de retorno e dashpot (diálogo "Closed-Loop Idle" do .ini).
+    const val IDLE_PID_WAIT = "pwmidle_pid_wait_timer"
+    const val IDLE_PID_RAMP = "pwmidle_targ_ramptime"
+    const val IDLE_TPS_MAX = "pwmidle_tps_threshold"
+    const val IDLE_RPMDOT_MAX = "pwmidle_rpmdot_threshold"
+    const val IDLE_LOAD_MIN = "pwmidle_decelload_threshold"
+    const val IDLE_RPMDOT_DISABLE = "pwmidle_rpmdot_disablepid"
+    const val IDLE_DASHPOT_STEPS = "pwmidle_dp_adder_steps"
+    const val IDLE_DASHPOT_DECAY = "pwmidle_dp_decay_factor"
+    const val IDLE_CLOSE_DELAY = "pwmidle_close_delay"
     const val IAC_STEP_TABLE = "iacstepTable"
     const val PWMIDLE_TARGET_RPMS = "pwmidle_target_rpms"
     const val PWMIDLE_CLT_TEMPS = "pwmidle_clt_temps"
@@ -85,6 +95,15 @@ object Ms2WritableFields {
         MegaSpeedWritableField(IAC_FULL_OPEN, "Passos bem abertos", "passos", 0.0, 4000.0, 0),
         MegaSpeedWritableField(PWMIDLE_OPEN_STEPS, "Passos do atuador aberto (malha fechada)", "passos", 0.0, 255.0, 0),
         MegaSpeedWritableField(PWMIDLE_CLOSED_STEPS, "Passos do atuador fechado (malha fechada)", "passos", 0.0, 255.0, 0),
+        MegaSpeedWritableField(IDLE_PID_WAIT, "Espera antes da malha fechada", "s", 2.0, 10.0, 1),
+        MegaSpeedWritableField(IDLE_PID_RAMP, "Tempo até o RPM alvo", "s", 2.0, 10.0, 1),
+        MegaSpeedWritableField(IDLE_TPS_MAX, "TPS máximo para ativar", "%", 0.0, 100.0, 1),
+        MegaSpeedWritableField(IDLE_RPMDOT_MAX, "RPMdot máximo para ativar", "rpm/s", 0.0, 1000.0, 0),
+        MegaSpeedWritableField(IDLE_LOAD_MIN, "Carga mínima para ativar", "%", 0.0, 100.0, 1),
+        MegaSpeedWritableField(IDLE_RPMDOT_DISABLE, "RPMdot que cancela a malha fechada", "rpm/s", 100.0, 1000.0, 0),
+        MegaSpeedWritableField(IDLE_DASHPOT_STEPS, "Passos extras do dashpot", "passos", 0.0, 20.0, 0),
+        MegaSpeedWritableField(IDLE_DASHPOT_DECAY, "Decaimento do dashpot", "", 0.0, 100.0, 0),
+        MegaSpeedWritableField(IDLE_CLOSE_DELAY, "Atraso para fechar (0 = não fecha)", "s", 0.0, 10.0, 0),
         MegaSpeedWritableField(REV_LIM, "Limite de rotação", "RPM", 1000.0, 15000.0, 0),
         MegaSpeedWritableField(REV_LIM_HYST, "Rotação de corte subtraindo", "RPM", 100.0, 1000.0, 0),
         MegaSpeedWritableField(REV_LIM_CLT_BASED, "Limite por temperatura (0=Normal, 1=Por CLT)", "", 0.0, 1.0, 0),

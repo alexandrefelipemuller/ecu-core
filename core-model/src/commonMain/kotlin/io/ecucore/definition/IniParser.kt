@@ -13,6 +13,7 @@ object IniParser {
         var queryCommand: String? = null
         var versionInfoCommand: String? = null
         var nPages: Int? = null
+        var bigEndian = false
         var ochBlockSize: Int? = null
         val pageSizes = mutableListOf<Int>()
         val pageIdentifiers = mutableListOf<String>()
@@ -47,6 +48,7 @@ object IniParser {
 
                 "constants" -> {
                     when (key.lowercase()) {
+                        "endianness" -> bigEndian = unquote(value.trim()).equals("big", ignoreCase = true)
                         "npages" -> nPages = value.toIntOrNull()
                         "pagesize" -> pageSizes += splitTopLevel(value).mapNotNull { it.trim().toIntOrNull() }
                         "pageidentifier" -> pageIdentifiers += splitTopLevel(value).map { unquote(it.trim()) }
@@ -128,8 +130,9 @@ object IniParser {
             ochBlockSize = ochBlockSize,
             tableDefinitions = tables,
             outputChannels = outputChannels,
-            fields = fields,
+            fields = if (bigEndian) fields.map { it.copy(bigEndian = true) } else fields,
             expressionVariables = expressionVariables,
+            bigEndian = bigEndian,
         )
     }
 

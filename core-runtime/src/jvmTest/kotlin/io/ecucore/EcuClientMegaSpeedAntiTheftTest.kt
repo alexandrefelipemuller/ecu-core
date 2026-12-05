@@ -82,7 +82,8 @@ class EcuClientMegaSpeedAntiTheftTest {
         assertEquals(userRevLimit, ecu.storedRevLimit())
         // O limite em 0 é a última gravação: antes dele a ECU ainda não está cortando.
         assertEquals(listOf(721, 636, 656), ecu.writes.map { it.offset })
-        assertTrue(ecu.burns.isNotEmpty() && ecu.burns.all { it == 0x04 })
+        // Um burn só, depois das três gravações conferidas na RAM.
+        assertEquals(listOf(0x04), ecu.burns)
         assertTrue(c.readAntiTheftLocked())
     }
 
@@ -116,12 +117,69 @@ class EcuClientMegaSpeedAntiTheftTest {
     }
 
     @Test
-    fun `destravar ecu ja destravada nao grava`() = runBlocking<Unit> {
+    fun `destravar ecu ja destravada nao grava mas confirma o burn`() = runBlocking<Unit> {
         val (c, ecu) = connect()
         ecu.userConfig()
         c.unlockAntiTheft()
         assertTrue(ecu.writes.isEmpty())
-        assertTrue(ecu.burns.isEmpty())
+        // Destrava anterior pode ter parado no burn: a flash ainda estaria travada.
+        assertEquals(listOf(0x04), ecu.burns)
+    }
+
+    /** ACK do 'b' chega como "\r\n..." (lido como tamanho 0x0D0A = 3338) na primeira vez. */
+    private fun ClientFakeEcu.garbageOnFirstBurns(count: Int) {
+        var left = count
+        onFrame = { cmd, _ ->
+            if (cmd == 'b' && left > 0) {
+                left--
+                listOf(byteArrayOf(0x0D, 0x0A, 0x0D, 0x0A))
+            } else {
+                null
+            }
+        }
+    }
+
+    @Test
+    fun `ack ilegivel do burn na trava e repetido e a trava completa`() = runBlocking<Unit> {
+        val (c, ecu) = connect()
+        ecu.userConfig()
+        ecu.garbageOnFirstBurns(1)
+
+        c.lockAntiTheft()
+
+        assertEquals(0, ecu.revLimit())
+        assertEquals(listOf(0x04), ecu.burns)
+        assertTrue(c.readAntiTheftLocked())
+    }
+
+    @Test
+    fun `ack ilegivel do burn na destrava e repetido`() = runBlocking<Unit> {
+        val (c, ecu) = connect()
+        ecu.userConfig()
+        c.lockAntiTheft()
+        ecu.burns.clear()
+        ecu.garbageOnFirstBurns(2)
+
+        c.unlockAntiTheft()
+
+        assertEquals(userRevLimit, ecu.revLimit())
+        assertEquals(listOf(0x04), ecu.burns)
+        assertFalse(c.readAntiTheftLocked())
+    }
+
+    @Test
+    fun `burn que nunca confirma falha mas a RAM fica travada`() = runBlocking<Unit> {
+        val (c, ecu) = connect()
+        ecu.userConfig()
+        ecu.garbageOnFirstBurns(10)
+
+        assertFailsWith<Exception> { c.lockAntiTheft() }
+
+        // Todas as gravações chegaram antes do burn: o app relê "travada" e deixa destravar.
+        assertTrue(c.readAntiTheftLocked())
+        ecu.onFrame = null
+        c.unlockAntiTheft()
+        assertFalse(c.readAntiTheftLocked())
     }
 
     @Test

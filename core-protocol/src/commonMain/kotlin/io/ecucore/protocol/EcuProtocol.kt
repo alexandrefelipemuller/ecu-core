@@ -36,7 +36,11 @@ class EcuProtocol(
         private const val PAGE_READ_CRC_MAX_ATTEMPTS = 3
         /** Tamanho máximo de um bloco de leitura de página (blockingFactor do INI para AVR). */
         private const val MAX_PAGE_READ_BLOCK = 251
+        // Mesmo limite na escrita: 'M' + 6 bytes de cabeçalho + dados + envelope (2 + 4) tem que
+        // caber no buffer serial de 264 bytes do AVR, senão o firmware ignora o frame inteiro.
+        private const val MAX_PAGE_WRITE_BLOCK = 240
         private const val PAGE_READ_CRC_RETRY_DELAY_MS = 40L
+        private const val PAGE_READ_TRUNCATED_RETRY_DELAY_MS = 300L
 
         // Response codes
         const val SERIAL_RC_OK = 0x00.toByte()
@@ -416,13 +420,29 @@ class EcuProtocol(
             }
         }
 
-        val response = sendModernCommand('d'.code.toByte(), byteArrayOf(pageNum))
+        // Firmware lê o número da página em serialPayload[2] ("d%2i" no .ini: 'd' + 0x00 + página).
+        // Mandar só 'd' + página fazia a ECU calcular o CRC de outra página.
+        val response = sendModernCommand('d'.code.toByte(), byteArrayOf(0x00, pageNum))
 
         return if (response.size >= 5 && response[0] == SERIAL_RC_OK) {
             readU32BE(response, 1)
         } else {
             0L
         }
+    }
+
+    /**
+     * CRC32 de uma tabela MS2/MS3/MegaSpeed (comando 'k'): `'k' + canId + tableId + 00 00 00 04`
+     * ("k%2i\x00\x00\x00\x04" no .ini). A ECU devolve status + CRC32 (BE) do bloco de 1 KiB da
+     * tabela em RAM (ms3/serial.c). Retorna `null` se a ECU não confirmar.
+     */
+    suspend fun getMsTableCrc(tableId: Int, canId: Int = 0): Long? {
+        val response = sendModernCommand(
+            'k'.code.toByte(),
+            byteArrayOf((canId and 0x0F).toByte(), (tableId and 0xFF).toByte(), 0x00, 0x00, 0x00, 0x04),
+            bypassTransportGate = true,
+        )
+        return if (response.size >= 5 && response[0] == SERIAL_RC_OK) readU32BE(response, 1) else null
     }
 
     /**
@@ -552,6 +572,21 @@ class EcuProtocol(
                     "readPage CRC mismatch page=${formatPageId(pageNum)} attempt=$attempt/$PAGE_READ_CRC_MAX_ATTEMPTS, repetindo: ${e.message}"
                 )
                 delay(PAGE_READ_CRC_RETRY_DELAY_MS)
+            } catch (e: ModernResponseReadException) {
+                // Cabeçalho (length) chegou mas o payload/CRC ficou pela metade: a ECU está viva e o
+                // frame foi truncado no link (achado de campo 2026-11, CH340 a 115200: "expected 252
+                // bytes, received 194"). Leitura é idempotente - descarta o resto, espera a ECU
+                // largar o frame e repete. Sem cabeçalho = ECU muda: não repete (custaria 5 s/tentativa).
+                if (e.stage == "length") throw e
+                attempt++
+                if (attempt >= PAGE_READ_CRC_MAX_ATTEMPTS) throw e
+                Logger.w(
+                    "EcuProtocol",
+                    "readPage frame truncado page=${formatPageId(pageNum)} attempt=$attempt/$PAGE_READ_CRC_MAX_ATTEMPTS, repetindo: ${e.message}"
+                )
+                runCatching { connection.clearInputBuffer() }
+                delay(PAGE_READ_TRUNCATED_RETRY_DELAY_MS)
+                runCatching { connection.clearInputBuffer() }
             }
         }
     }
@@ -1502,7 +1537,7 @@ class EcuProtocol(
     }
 
     class ModernResponseReadException(
-        private val stage: String,
+        val stage: String,
         private val cmd: Byte,
         private val expected: Int,
         cause: Exception
@@ -1533,6 +1568,15 @@ class EcuProtocol(
 
         val ecuFamily = sessionEcuFamily
         val useTableEnvelope = ecuFamily == EcuFamily.MS2 || ecuFamily == EcuFamily.MEGASPEED || ecuFamily == EcuFamily.MS3
+        if (!useTableEnvelope && data.size > MAX_PAGE_WRITE_BLOCK) {
+            var done = 0
+            while (done < data.size) {
+                val n = minOf(MAX_PAGE_WRITE_BLOCK, data.size - done)
+                writePage(pageNum, offset + done, data.copyOfRange(done, done + n))
+                done += n
+            }
+            return
+        }
 
         // Criar payload (M + pageId(2 bytes) + offset + length + data)
         val extraPayload = ByteArray(6 + data.size)

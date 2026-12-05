@@ -21,6 +21,7 @@ import io.ecucore.model.IniConfigView
 import io.ecucore.model.MegaSpeedConfigView
 import io.ecucore.model.MegaSpeedLogCapture
 import io.ecucore.model.MegaSpeedLoggerKind
+import io.ecucore.model.MegaSpeedIdleTestParams
 import io.ecucore.model.MegaSpeedTestCommand
 import io.ecucore.model.MegaSpeedTestParams
 import io.ecucore.model.MegaSpeedTestStatus
@@ -44,6 +45,21 @@ interface EcuTransport {
     fun startLiveDataStream(intervalMs: Long = 100)
 
     fun stopLiveDataStream()
+
+    /**
+     * Pede ANTES de pausar o live stream as confirmações que a gravação pediria no meio do caminho
+     * (aviso de uso/veículo em movimento e, com [kind], "mudança grande" na tabela). A aprovação é
+     * reaproveitada pela gravação seguinte, que então não para esperando o usuário com a linha muda
+     * (pontes Wi-Fi/serial e simuladores derrubam conexão ociosa; Bluetooth instável idem).
+     * Recusa lança [io.ecucore.WriteNotPermittedException] / [io.ecucore.TableChangeRejectedException].
+     * Padrão: nada a confirmar (transportes sem guardas, ex.: demo).
+     */
+    suspend fun preauthorizeWrite(
+        operation: String,
+        kind: io.ecucore.model.TableChangeKind? = null,
+        values: List<List<Int>>? = null,
+        mapIndex: Int = 1,
+    ) {}
 
     suspend fun pauseLiveDataStream(timeoutMs: Long = 6000) {
         stopLiveDataStream()
@@ -105,6 +121,16 @@ interface EcuTransport {
      * ("Sincronizar"), para não sobrescrever mudanças feitas na ECU por fora do app.
      */
     fun invalidateConfigPageCache() {}
+
+    /**
+     * Confere o cache persistente de páginas contra o CRC32 que a ECU informa ('d' no Speeduino,
+     * 'k' no MS2/MegaSpeed). Página com CRC igual ao registrado tem a validade renovada; diferente
+     * é descartada (outro tuner/aparelho mexeu na ECU). Com [adoptSessionReads], páginas lidas da
+     * ECU nesta conexão e ainda sem CRC registrado passam a ter o CRC atual (chamar depois do sync).
+     * ECU que não responde ao CRC mantém o comportamento antigo (só TTL).
+     */
+    suspend fun validateConfigPageCache(adoptSessionReads: Boolean = false): ConfigPageCacheValidation =
+        ConfigPageCacheValidation.NONE
 
     fun isReadOnlySafeMode(): Boolean = false
 
@@ -192,6 +218,13 @@ interface EcuTransport {
         throw UnsupportedOperationException("MegaSpeed output test not supported by this transport")
 
     suspend fun writeMegaSpeedTestParams(params: MegaSpeedTestParams): Unit =
+        throw UnsupportedOperationException("MegaSpeed output test not supported by this transport")
+
+    suspend fun readMegaSpeedIdleTestParams(): MegaSpeedIdleTestParams =
+        throw UnsupportedOperationException("MegaSpeed output test not supported by this transport")
+
+    /** Grava posição/homing do teste da lenta em RAM (sem burn). [pwm] limita a posição a 0..100 %. */
+    suspend fun writeMegaSpeedIdleTestParams(params: MegaSpeedIdleTestParams, pwm: Boolean = false): Unit =
         throw UnsupportedOperationException("MegaSpeed output test not supported by this transport")
 
     suspend fun executeMegaSpeedTestCommand(command: MegaSpeedTestCommand): Unit =
@@ -291,4 +324,20 @@ interface EcuTransport {
 
     suspend fun writeEngineConstants(engineConstants: EngineConstants): Unit =
         throw UnsupportedOperationException("Engine constants write not supported by this transport")
+}
+
+/** Resultado de [EcuTransport.validateConfigPageCache]. */
+data class ConfigPageCacheValidation(
+    /** CRC igual ao registrado: cache mantido e renovado. */
+    val confirmed: List<Int> = emptyList(),
+    /** CRC diferente (ou sem CRC registrado de sessão anterior): cache descartado. */
+    val invalidated: List<Int> = emptyList(),
+    /** Lidas nesta conexão: CRC atual registrado. */
+    val adopted: List<Int> = emptyList(),
+    /** ECU não informou CRC: cache mantido só pelo TTL. */
+    val unverified: List<Int> = emptyList(),
+) {
+    companion object {
+        val NONE = ConfigPageCacheValidation()
+    }
 }

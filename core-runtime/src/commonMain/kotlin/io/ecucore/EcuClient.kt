@@ -83,6 +83,7 @@ import io.ecucore.model.MegaSpeedLiveChannels
 import io.ecucore.model.MegaSpeedLoggerKind
 import io.ecucore.model.MegaSpeedOutputTest
 import io.ecucore.model.MegaSpeedOutputTestGuard
+import io.ecucore.model.MegaSpeedIdleTestParams
 import io.ecucore.model.MegaSpeedTestCommand
 import io.ecucore.model.MegaSpeedTestDecision
 import io.ecucore.model.MegaSpeedTestKind
@@ -118,6 +119,7 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import io.ecucore.shared.MonotonicClock
 import io.ecucore.shared.WallClock
+import io.ecucore.transport.ConfigPageCacheValidation
 import io.ecucore.shared.formatDecimal
 import io.ecucore.shared.toHex02
 
@@ -147,6 +149,9 @@ class EcuClient(
     private val pageCacheTtlMs: Long = PAGE_CACHE_TTL_MS,
 ) : io.ecucore.transport.EcuTransport {
     companion object {
+        /** Janela em que a aprovação de [preauthorizeWrite] vale (gravar + conferir + burn). */
+        internal const val PREAUTHORIZED_WRITE_WINDOW_MS = 60_000L
+
         private const val TAG = "EcuClient"
         /** STATUS3_DONELOG do firmware: logger de dente/gatilho/composto terminou (status3 bit 1). */
         private const val DONELOG_BIT = 0x02
@@ -167,6 +172,7 @@ class EcuClient(
         // Esperar mais que o timeout de recepção serial do firmware (~400ms) deixa a ECU
         // descartar o frame parcial e voltar a aceitar comandos alinhados.
         private const val LIVE_DATA_DESYNC_RESYNC_DELAY_MS = 450L
+        private const val ANTI_THEFT_BURN_MAX_ATTEMPTS = 3
         // Marcador estável na mensagem de erro quando o stream desiste por dessincronização
         // persistente num link que já estava funcionando. Usado pelo app para classificar a
         // falha como condição de link (ruído/perda de bytes), não como defeito de protocolo.
@@ -195,6 +201,8 @@ class EcuClient(
         // com legacy ainda liberado, bytes 'A'..'z' desse lixo viram comandos 'W' (escrita de 1
         // byte na RAM) - célula corrompida sem nenhum erro visível. Só o read-back pega isso.
         private const val TABLE_WRITE_CHUNK_SIZE = 64
+        /** Menor bloco usado quando um passe inteiro foi ignorado pela ECU. */
+        private const val TABLE_WRITE_MIN_CHUNK_SIZE = 16
 
         /** Respiro depois do burn antes de reler (a ECU está gravando a EEPROM e pode não responder). */
         private const val POST_BURN_SETTLE_MS = 150L
@@ -311,12 +319,43 @@ class EcuClient(
      */
     var writeGuard: (suspend (operation: String) -> Boolean)? = null
 
+    /** Até quando o [writeGuard] já aprovado em [preauthorizeWrite] dispensa nova pergunta. */
+    private var writeGuardApprovedUntilMs: Long = 0L
+
+    /** "Mudança grande" já confirmada em [preauthorizeWrite]: uso único, mesma tabela e valores. */
+    private var preapprovedTableChange: Pair<TableChangeKind, List<List<Int>>>? = null
+
+    override suspend fun preauthorizeWrite(
+        operation: String,
+        kind: TableChangeKind?,
+        values: List<List<Int>>?,
+        mapIndex: Int,
+    ) {
+        writeGuard?.let { guard ->
+            if (!guard(operation)) throw WriteNotPermittedException(operation)
+            writeGuardApprovedUntilMs = MonotonicClock.nowMillis() + PREAUTHORIZED_WRITE_WINDOW_MS
+        }
+        if (kind == null || values == null) return
+        confirmTableChange(kind, values) {
+            when (kind) {
+                TableChangeKind.VE -> readVeTable(mapIndex).values
+                TableChangeKind.IGNITION -> readIgnitionTable(mapIndex).values
+                TableChangeKind.AFR -> readAfrTable().values
+            }
+        }
+        preapprovedTableChange = kind to values
+    }
+
     private suspend fun confirmTableChange(
         kind: TableChangeKind,
         updated: List<List<Int>>,
         readCurrent: suspend () -> List<List<Int>>,
     ) {
         val guard = tableChangeGuard ?: return
+        if (preapprovedTableChange?.let { it.first == kind && it.second == updated } == true) {
+            preapprovedTableChange = null
+            return
+        }
         val current = try {
             readCurrent()
         } catch (e: CancellationException) {
@@ -924,6 +963,69 @@ class EcuClient(
     }
 
     /**
+     * Páginas gravadas no cache com bytes lidos da ECU nesta conexão (candidatas a adotar o CRC).
+     * Conjunto imutável reatribuído (commonMain não tem synchronized); perder uma entrada numa
+     * corrida só faz a página ser relida na próxima conexão.
+     */
+    private var pagesCachedThisSession: Set<Int> = emptySet()
+
+    override suspend fun validateConfigPageCache(adoptSessionReads: Boolean): ConfigPageCacheValidation = withEcuIo {
+        val identity = cacheIdentity() ?: return@withEcuIo ConfigPageCacheValidation.NONE
+        val family = firmwareInfo?.family ?: return@withEcuIo ConfigPageCacheValidation.NONE
+        // Primeira validação da conexão: o que estava no cache veio de sessões anteriores.
+        if (!adoptSessionReads) pagesCachedThisSession = emptySet()
+        val sessionPages = pagesCachedThisSession
+        val confirmed = mutableListOf<Int>()
+        val invalidated = mutableListOf<Int>()
+        val adopted = mutableListOf<Int>()
+        val unverified = mutableListOf<Int>()
+        val now = WallClock.nowEpochMillis()
+        for (page in pageCache.cachedPages(identity).sorted()) {
+            val ecuCrc = try {
+                readEcuPageCrc(page, family)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.w(TAG, "CRC da página ${formatPageId(page)} indisponível: ${e.message}")
+                null
+            }
+            val storedCrc = pageCache.pageCrc(identity, page)
+            when {
+                ecuCrc == null -> unverified += page
+                storedCrc == ecuCrc -> {
+                    pageCache.touchPage(identity, page, now)
+                    confirmed += page
+                }
+                storedCrc == null && adoptSessionReads && page in sessionPages -> {
+                    pageCache.storePageCrc(identity, page, ecuCrc)
+                    adopted += page
+                }
+                else -> {
+                    pageCache.invalidatePage(identity, page)
+                    // Próximas leituras desta conexão refletem este CRC.
+                    pageCache.storePageCrc(identity, page, ecuCrc)
+                    pagesCachedThisSession = pagesCachedThisSession - page
+                    invalidated += page
+                }
+            }
+        }
+        val result = ConfigPageCacheValidation(confirmed, invalidated, adopted, unverified)
+        Logger.d(TAG, "Validação CRC do cache: $result")
+        result
+    }
+
+    private suspend fun readEcuPageCrc(page: Int, family: EcuFamily): Long? = when {
+        family == EcuFamily.SPEEDUINO -> protocol.getPageCRC(page.toByte()).takeIf { it != 0L }
+        isMs2Cacheable(family) -> protocol.getMsTableCrc(page)
+        else -> null
+    }
+
+    private fun storeInPageCache(identity: String, page: Int, offset: Int, length: Int, data: ByteArray) {
+        pageCache.store(identity, page, offset, length, data, WallClock.nowEpochMillis())
+        pagesCachedThisSession = pagesCachedThisSession + page
+    }
+
+    /**
      * Obtém table definitions carregadas
      * @return TableDefinitions ou null se não conectado
      */
@@ -1223,7 +1325,7 @@ class EcuClient(
         }
 
         if (cacheIdentity != null && result.size == length) {
-            pageCache.store(cacheIdentity, pageNum, offset, length, result, WallClock.nowEpochMillis())
+            storeInPageCache(cacheIdentity, pageNum, offset, length, result)
         }
         return result
     }
@@ -1310,7 +1412,7 @@ class EcuClient(
         }
         val result = readTableLimited(pageId, offset, length, EcuFamily.MS2)
         if (identity != null && result.size == length) {
-            pageCache.store(identity, pageId, offset, length, result, WallClock.nowEpochMillis())
+            storeInPageCache(identity, pageId, offset, length, result)
         }
         return result
     }
@@ -1669,7 +1771,7 @@ class EcuClient(
     /**
      * Grava calibração de pressão (MAP/Baro/EMAP) em Page 1 + burn.
      */
-    override suspend fun writePressureCalibration(calibration: PressureCalibration, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writePressureCalibration(calibration: PressureCalibration, burn: Boolean) = withEcuIo {
         ensureWritable("writePressureCalibration")
         requireSpeeduinoLayout("writePressureCalibration")
         requireModernPageLayout("writePressureCalibration")
@@ -1711,7 +1813,7 @@ class EcuClient(
     /**
      * Grava calibração de TPS em Page 1 + burn.
      */
-    override suspend fun writeTpsCalibration(calibration: TpsCalibration, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writeTpsCalibration(calibration: TpsCalibration, burn: Boolean) = withEcuIo {
         ensureWritable("writeTpsCalibration")
         if (isMs2TpsCalibrationFamily()) {
             val ms2Calibration = calibration.copy(adcMax = TpsCalibration.ADC_MAX_10BIT)
@@ -1724,7 +1826,7 @@ class EcuClient(
                 ),
                 "TPS Calibration (MS2)",
             )
-            return@withContext
+            return@withEcuIo
         }
         requireSpeeduinoLayout("writeTpsCalibration")
         requireModernPageLayout("writeTpsCalibration")
@@ -1764,7 +1866,7 @@ class EcuClient(
      * Só o trecho dos campos de sensores genéricos (662..773) vai pro fio - o resto da página
      * (idle, flex, ...) nunca é reenviado, então um byte lido errado ali não tem como ser gravado.
      */
-    override suspend fun writeMs3GenericSensor(config: Ms3GenericSensorConfig, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writeMs3GenericSensor(config: Ms3GenericSensorConfig, burn: Boolean) = withEcuIo {
         ensureWritable("writeMs3GenericSensor")
         val signature = requireMs3Signature("writeMs3GenericSensor")
         val generation = Ms3GenericSensors.generationFor(signature)
@@ -1830,7 +1932,7 @@ class EcuClient(
      * Grava as configurações de marcha lenta no Speeduino: lê a página 6, troca só os campos de marcha lenta
      * e grava a página uma vez (as demais páginas não são tocadas).
      */
-    override suspend fun writeIdleControlSettings(settings: IdleControlSettings, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writeIdleControlSettings(settings: IdleControlSettings, burn: Boolean) = withEcuIo {
         ensureWritable("writeIdleControlSettings")
         requireIdleSupported("writeIdleControlSettings")
         val layout = idleLayout()
@@ -1898,9 +2000,16 @@ class EcuClient(
     /** Só para teste: substitui o prazo do watchdog para não depender de segundos reais. */
     internal var megaSpeedTestWatchdogOverrideMs: Long? = null
 
+    // MS2/Extra 3.4.x usa os mesmos comandos (cmdtest*), a mesma página 4 (testop_*, iacpostest) e o
+    // mesmo status3 @80 do MegaSpeed: conferido entre microsquirt.ini 3.4.4 e Atual_MegaSpeedMS2-X.ini.
+    /** Algum teste que não o da lenta foi acionado neste client (exige a parada completa). */
+    @kotlin.concurrent.Volatile
+    private var nonIdleTestUsed = false
+
     private fun requireMegaSpeedTest() {
-        if (firmwareInfo?.family != EcuFamily.MEGASPEED) {
-            throw UnsupportedOperationException("Output test is available only for MegaSpeed")
+        val family = firmwareInfo?.family
+        if (family != EcuFamily.MEGASPEED && family != EcuFamily.MS2) {
+            throw UnsupportedOperationException("Output test is available only for MegaSpeed and MS2/Extra")
         }
     }
 
@@ -1931,6 +2040,26 @@ class EcuClient(
         invalidateConfigPageCache()
     }
 
+    override suspend fun readMegaSpeedIdleTestParams(): MegaSpeedIdleTestParams {
+        requireMegaSpeedTest()
+        invalidateConfigPageCache()
+        val bytes = readConfigChunk(MegaSpeedOutputTest.PARAMS_PAGE, MegaSpeedIdleTestParams.OFFSET,
+            MegaSpeedIdleTestParams.LENGTH)
+        return MegaSpeedIdleTestParams.fromBytes(bytes)
+    }
+
+    override suspend fun writeMegaSpeedIdleTestParams(params: MegaSpeedIdleTestParams, pwm: Boolean) {
+        requireMegaSpeedTest()
+        params.validate(pwm)?.let { throw MegaSpeedTestRefusedException(it) }
+        ensureWritable("writeMegaSpeedIdleTestParams")
+        invalidateConfigPageCache()
+        withEcuIo {
+            protocol.writeTable(MegaSpeedOutputTest.PARAMS_PAGE, MegaSpeedIdleTestParams.OFFSET, params.toBytes(),
+                EcuFamily.MS2)
+        }
+        invalidateConfigPageCache()
+    }
+
     override suspend fun executeMegaSpeedTestCommand(command: MegaSpeedTestCommand) {
         requireMegaSpeedTest()
         if (!command.isOff) {
@@ -1947,6 +2076,7 @@ class EcuClient(
                 }
             }
         }
+        if (!command.isOff && command.kind != MegaSpeedTestKind.IDLE_ACTUATOR) nonIdleTestUsed = true
         sendMegaSpeedTestFrame(command)
         if (command.isOff) {
             // Desligar algo não cancela o watchdog (pode haver outra saída ligada); só STOP_TEST_MODE o encerra.
@@ -1969,7 +2099,15 @@ class EcuClient(
     private suspend fun sendMegaSpeedStopAll(): Int {
         var failures = 0
         // Tudo é tentado mesmo que um falhe; sem ensureWritable: desligar nunca é bloqueado.
-        for (command in MegaSpeedTestCommand.STOP_ALL) {
+        // MS2/Extra: fora do modo de teste o firmware recusa tudo que não é da lenta (do_testmode) e cada recusa
+        // custava ~1,2 s de canal parado (campo 2026-11: 8 falhas, 10 s sem live data). Se só a lenta foi usada
+        // nesta conexão, basta devolver a válvula.
+        val commands = if (firmwareInfo?.family == EcuFamily.MS2 && !nonIdleTestUsed) {
+            listOf(MegaSpeedTestCommand.IDLE_OFF)
+        } else {
+            MegaSpeedTestCommand.STOP_ALL
+        }
+        for (command in commands) {
             try {
                 sendMegaSpeedTestFrame(command)
             } catch (e: CancellationException) {
@@ -2152,6 +2290,11 @@ class EcuClient(
 
     override suspend fun writeIniCurve(name: String, values: List<Double>) {
         ensureWritable("writeIniCurve")
+        withEcuIo { writeIniCurveUnlocked(name, values) }
+    }
+
+    private suspend fun writeIniCurveUnlocked(name: String, values: List<Double>) {
+        ensureWritable("writeIniCurve")
         val spec = curveSpec(name)
         val c = iniCurve(spec)
         require(values.size == c.count) { "${spec.label}: esperado ${c.count} pontos, recebido ${values.size}" }
@@ -2191,6 +2334,11 @@ class EcuClient(
     }
 
     override suspend fun writeMegaSpeedConfigField(field: String, value: Double) {
+        ensureWritable("writeMegaSpeedConfigField")
+        withEcuIo { writeMegaSpeedConfigFieldUnlocked(field, value) }
+    }
+
+    private suspend fun writeMegaSpeedConfigFieldUnlocked(field: String, value: Double) {
         ensureWritable("writeMegaSpeedConfigField")
         requireMegaSpeedForFieldAccess()
         invalidateConfigPageCache() // lê o valor atual direto da ECU antes de decidir o que gravar
@@ -2317,13 +2465,38 @@ class EcuClient(
         )
     }
 
+    /** Grava e confere na RAM, sem burn: a trava/destrava queima a tabela uma vez só no fim ([burnMegaSpeedAntiTheft]). */
     private suspend fun writeMegaSpeedAntiTheftBytes(offset: Int, data: ByteArray, label: String) {
         val current = readConfigChunk(MegaSpeedAntiTheft.TABLE_ID, offset, data.size)
         if (current.contentEquals(data)) return
         writeMsTableVerified(
-            TableRegions(listOf(TableRegion(MegaSpeedAntiTheft.TABLE_ID, offset, data)), setOf(MegaSpeedAntiTheft.TABLE_ID)),
+            TableRegions(listOf(TableRegion(MegaSpeedAntiTheft.TABLE_ID, offset, data)), emptySet()),
             "MegaSpeed antifurto ($label)",
         )
+    }
+
+    /**
+     * Achado de campo 2026-11 (MegaSpeed via Wi-Fi): o ACK do 'b' chegou como lixo (`0x0D0A` lido
+     * como tamanho, "Response too large: 3338 bytes") depois de a ECU já ter aplicado a trava. A
+     * exceção abortava a sequência no meio e o app achava que não tinha travado. O burn é
+     * idempotente: com a RAM já conferida, um ACK ilegível é repetido após limpar o buffer.
+     */
+    private suspend fun burnMegaSpeedAntiTheft(label: String) {
+        var lastError: Exception? = null
+        repeat(ANTI_THEFT_BURN_MAX_ATTEMPTS) { attempt ->
+            try {
+                protocol.burnTable(MegaSpeedAntiTheft.TABLE_ID, EcuFamily.MS3)
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                Logger.w(TAG, "Antifurto ($label): burn ${attempt + 1}/$ANTI_THEFT_BURN_MAX_ATTEMPTS falhou: ${e.message}")
+                delay(LIVE_DATA_DESYNC_RESYNC_DELAY_MS)
+                runCatching { connection.clearInputBuffer() }
+            }
+        }
+        throw Exception("Antifurto ($label): gravado na RAM, mas o burn não confirmou: ${lastError?.message}", lastError)
     }
 
     private suspend fun readAntiTheftOptionsByte(): Int =
@@ -2361,6 +2534,7 @@ class EcuClient(
             MegaSpeedAntiTheft.encode(MegaSpeedAntiTheft.LOCKED_REV_LIMIT),
             "limite em 0 RPM",
         )
+        burnMegaSpeedAntiTheft("travar")
         return original.toRaw()
     }
 
@@ -2368,7 +2542,10 @@ class EcuClient(
     private suspend fun unlockMegaSpeedAntiTheft(originalRaw: Int?) {
         val state = readMegaSpeedAntiTheft()
         if (!state.locked) {
-            Logger.d(TAG, "Antifurto: ECU já destravada; nada a gravar")
+            // RAM já destravada: queima mesmo assim, porque uma destrava anterior pode ter parado
+            // no burn e deixado a flash travada (voltaria a travar no próximo liga/desliga).
+            Logger.d(TAG, "Antifurto: ECU já destravada na RAM; só confirma o burn")
+            burnMegaSpeedAntiTheft("destravar (só burn)")
             return
         }
         val stash = readConfigChunk(MegaSpeedAntiTheft.TABLE_ID, MegaSpeedAntiTheft.MARKER_OFFSET, MegaSpeedAntiTheft.STASH_LENGTH)
@@ -2391,6 +2568,7 @@ class EcuClient(
         options = MegaSpeedAntiTheft.REV_LIMIT_FUEL_CUT.write(options, original.fuelCut)
         writeMegaSpeedAntiTheftBytes(MegaSpeedAntiTheft.OPTIONS_OFFSET, byteArrayOf(options.toByte()), "opções originais")
         writeMegaSpeedAntiTheftBytes(MegaSpeedAntiTheft.MARKER_OFFSET, ByteArray(MegaSpeedAntiTheft.STASH_LENGTH), "apaga assinatura")
+        burnMegaSpeedAntiTheft("destravar")
     }
 
     private class SpeeduinoAntiTheftState(val marker: Int, val revLimitStored: Int, val protectMinRpmStored: Int) {
@@ -2489,7 +2667,14 @@ class EcuClient(
     private suspend fun unlockSpeeduinoAntiTheft(originalRaw: Int?) {
         val state = readSpeeduinoAntiTheft()
         if (!state.locked) {
-            Logger.d(TAG, "Antifurto: ECU já destravada; nada a gravar")
+            // Destrava anterior pode ter parado no burn: conclui só o que esta conexão gravou e não
+            // queimou. Sem pendência não grava nada.
+            if (writeLedger.pending().isNotEmpty()) {
+                Logger.d(TAG, "Antifurto: ECU já destravada na RAM; conclui o burn pendente")
+                burnConfigGuarded()
+            } else {
+                Logger.d(TAG, "Antifurto: ECU já destravada; nada a gravar")
+            }
             return
         }
         val original = try {
@@ -2623,6 +2808,11 @@ class EcuClient(
      */
     override suspend fun writeEngineProtectionConfig(config: EngineProtectionConfig, burn: Boolean) {
         ensureWritable("writeEngineProtectionConfig")
+        withEcuIo { writeEngineProtectionConfigUnlocked(config, burn) }
+    }
+
+    private suspend fun writeEngineProtectionConfigUnlocked(config: EngineProtectionConfig, burn: Boolean) {
+        ensureWritable("writeEngineProtectionConfig")
         requireSpeeduinoLayout("writeEngineProtectionConfig")
         ConfigValidator.requireValid(ConfigValidator.validateEngineProtection(config))
         if (firmwareInfo?.family == EcuFamily.RUSEFI) {
@@ -2689,6 +2879,11 @@ class EcuClient(
      */
     override suspend fun writeClosedLoopCorrectionConfig(config: ClosedLoopCorrectionConfig, burn: Boolean) {
         ensureWritable("writeClosedLoopCorrectionConfig")
+        withEcuIo { writeClosedLoopCorrectionConfigUnlocked(config, burn) }
+    }
+
+    private suspend fun writeClosedLoopCorrectionConfigUnlocked(config: ClosedLoopCorrectionConfig, burn: Boolean) {
+        ensureWritable("writeClosedLoopCorrectionConfig")
         val era = firmwareInfo?.era ?: FirmwareEra.MODERN_2025
         if (!ClosedLoopCorrectionMapper.isSupported(era)) {
             throw UnsupportedOperationException("Correcoes AFR/O2 requerem firmware Speeduino moderno")
@@ -2730,6 +2925,11 @@ class EcuClient(
      * Grava Trigger Settings (Page 4) + Burn
      */
     override suspend fun writeTriggerSettings(settings: TriggerSettings, burn: Boolean) {
+        ensureWritable("writeTriggerSettings")
+        withEcuIo { writeTriggerSettingsUnlocked(settings, burn) }
+    }
+
+    private suspend fun writeTriggerSettingsUnlocked(settings: TriggerSettings, burn: Boolean) {
         ensureWritable("writeTriggerSettings")
         if (firmwareInfo?.family == EcuFamily.SPEEDUINO) requireModernPageLayout("writeTriggerSettings")
         if (firmwareInfo?.family == EcuFamily.RUSEFI) {
@@ -2786,7 +2986,7 @@ class EcuClient(
     /**
      * Grava configuração do Secondary Serial (Page 9, offset 0) + Burn
      */
-    override suspend fun writeSecondarySerialConfig(config: SecondarySerialConfig, burn: Boolean) = withContext(Dispatchers.IO) {
+    override suspend fun writeSecondarySerialConfig(config: SecondarySerialConfig, burn: Boolean) = withEcuIo {
         ensureWritable("writeSecondarySerialConfig")
         requireSpeeduinoLayout("writeSecondarySerialConfig")
         requireModernPageLayout("writeSecondarySerialConfig")
@@ -2978,6 +3178,11 @@ class EcuClient(
      * Grava Engine Constants (Page 1 - 128 bytes) + Burn
      */
     override suspend fun writeEngineConstants(engineConstants: EngineConstants) {
+        ensureWritable("writeEngineConstants")
+        withEcuIo { writeEngineConstantsUnlocked(engineConstants) }
+    }
+
+    private suspend fun writeEngineConstantsUnlocked(engineConstants: EngineConstants) {
         ensureWritable("writeEngineConstants")
         if (firmwareInfo?.family == EcuFamily.RUSEFI) {
             throw UnsupportedOperationException("rusEFI Engine Constants are not mapped in this version")
@@ -3233,9 +3438,10 @@ class EcuClient(
             )
             runCatching { pageWriteAnomalyListener?.invoke(event) }.onFailure { noteSwallowed("listener_page_write_anomaly", it) }
         }
+        var passChunkSize = chunkSize
         for (pass in 1..TABLE_WRITE_VERIFY_MAX_PASSES) {
             try {
-                val retried = writePageChunksWithRetry(pageNum, data, chunkSize, offset, failFastOnRange = rethrowRangeRejection)
+                val retried = writePageChunksWithRetry(pageNum, data, passChunkSize, offset, failFastOnRange = rethrowRangeRejection)
                 // Chunk rejeitado e recuperado no retry: o retry pode ter sobrescrito o lixo, mas
                 // 0x82 no link continua sendo sinal que precisa chegar na telemetria.
                 lastWriteError = null
@@ -3256,9 +3462,40 @@ class EcuClient(
             runCatching { connection.clearInputBuffer() }
             invalidateCachedPage(pageNum)
             pendingSpeeduinoPageReadbacks.remove(pageNum)
-            val readBack = readPage(pageNum, offset, data.size)
+            var readBack = readPage(pageNum, offset, data.size)
             invalidateCachedPage(pageNum)
             mismatches = data.indices.filter { i -> i >= readBack.size || readBack[i] != data[i] }
+            // Read-back desalinhado (lixo no buffer antes do quadro, comum em ponte Wi-Fi/TCP): o
+            // conteúdo pode estar certo. Relê uma vez antes de concluir que a gravação falhou, senão
+            // a restauração desfaz a RAM e regrava sem fim (campo 2026-11, 202501 via Wi-Fi, shift=-8).
+            val firstShift = if (mismatches.isNotEmpty()) PageWriteDiagnostics.detectShift(data, readBack) else null
+            if (firstShift != null) {
+                Logger.w(TAG, "$label: read-back desalinhado (shift=$firstShift); relendo antes de concluir")
+                delay(LIVE_DATA_DESYNC_RESYNC_DELAY_MS * 2)
+                runCatching { connection.clearInputBuffer() }
+                invalidateCachedPage(pageNum)
+                val reread = readPage(pageNum, offset, data.size)
+                invalidateCachedPage(pageNum)
+                val rereadMismatches = data.indices.filter { i -> i >= reread.size || reread[i] != data[i] }
+                if (rereadMismatches.size < mismatches.size) {
+                    anomalies += PageWriteAnomaly(
+                        pageId = pageNum,
+                        label = label,
+                        pass = pass,
+                        mismatchedOffsets = mismatches,
+                        expected = mismatches.take(16).map { data[it].toInt() and 0xFF },
+                        actual = mismatches.take(16).map { readBack.getOrNull(it)?.toInt()?.and(0xFF) ?: -1 },
+                        writeErrorMessage = null,
+                        writeResponseCode = null,
+                        recovered = false,
+                        readBackSize = readBack.size,
+                        shiftHint = firstShift,
+                        ioLockState = ioLockState(),
+                    )
+                    readBack = reread
+                    mismatches = rereadMismatches
+                }
+            }
             val passError = lastWriteError ?: retriedWriteError
             if (mismatches.isNotEmpty() || passError != null) {
                 val shown = mismatches.take(16)
@@ -3290,6 +3527,11 @@ class EcuClient(
                 writeLedger.recordVerified(pageNum, offset, data, label)
                 return
             }
+            // Todos os bytes divergentes = a ECU ignorou a escrita (frame grande demais pro buffer),
+            // não ruído no link: repetir o mesmo envio não adianta, então o próximo passe usa blocos menores.
+            if (mismatches.size == data.size && data.size > 1) {
+                passChunkSize = (passChunkSize / 2).coerceAtLeast(TABLE_WRITE_MIN_CHUNK_SIZE)
+            }
             Logger.w(
                 TAG,
                 "$label: read-back divergiu em ${mismatches.size} bytes no passe $pass " +
@@ -3315,13 +3557,16 @@ class EcuClient(
 
     /**
      * Gravação de página inteira de backup/restauração. Speeduino: mesma garantia das tabelas
-     * (read-back antes do burn, rollback da RAM), mas num único frame como sempre foi e com RANGE_ERR
+     * (read-back antes do burn, rollback da RAM), em blocos de [TABLE_WRITE_CHUNK_SIZE] e com RANGE_ERR
      * propagado intacto. Demais famílias não têm read-back aqui: ficam como `unverified` no livro.
      */
     private suspend fun writeRawConfigPage(pageNum: Int, data: ByteArray) {
         val label = "restore ${formatPageId(pageNum)}"
         if (firmwareInfo?.family == EcuFamily.SPEEDUINO) {
-            writeSpeeduinoTableVerified(pageNum, 0, data, label, chunkSize = data.size.coerceAtLeast(1), rethrowRangeRejection = true)
+            // Em blocos, como a gravação de tabelas: a página inteira num só 'M' (288 + envelope ≈ 300
+            // bytes) estoura o buffer serial de 264 bytes do AVR e a ECU ignora a escrita inteira
+            // (campo 2026-11, restauração da AFR: 288/288 bytes divergentes no read-back).
+            writeSpeeduinoTableVerified(pageNum, 0, data, label, chunkSize = TABLE_WRITE_CHUNK_SIZE, rethrowRangeRejection = true)
         } else {
             writeConfigPage(pageNum.toByte(), 0, data)
             writeLedger.recordUnverified(pageNum, 0, data, label)
@@ -3505,6 +3750,11 @@ class EcuClient(
      */
     override suspend fun writeVeTable(veTable: VeTable, mapIndex: Int) {
         ensureWritable("writeVeTable")
+        withEcuIo { writeVeTableUnlocked(veTable, mapIndex) }
+    }
+
+    private suspend fun writeVeTableUnlocked(veTable: VeTable, mapIndex: Int) {
+        ensureWritable("writeVeTable")
         if (firmwareInfo?.family == EcuFamily.MS2 || firmwareInfo?.family == EcuFamily.MEGASPEED) {
             writeMs2VeTable(veTable)
             return
@@ -3555,6 +3805,11 @@ class EcuClient(
      */
     override suspend fun writeIgnitionTable(ignitionTable: IgnitionTable, mapIndex: Int) {
         ensureWritable("writeIgnitionTable")
+        withEcuIo { writeIgnitionTableUnlocked(ignitionTable, mapIndex) }
+    }
+
+    private suspend fun writeIgnitionTableUnlocked(ignitionTable: IgnitionTable, mapIndex: Int) {
+        ensureWritable("writeIgnitionTable")
         if (firmwareInfo?.family == EcuFamily.MS2 || firmwareInfo?.family == EcuFamily.MEGASPEED) {
             writeMs2IgnitionTable(ignitionTable)
             return
@@ -3598,6 +3853,11 @@ class EcuClient(
      * Grava Dwell Table (Page 12 - 192 bytes) + Burn
      */
     override suspend fun writeDwellTable(dwellTable: DwellTable) {
+        ensureWritable("writeDwellTable")
+        withEcuIo { writeDwellTableUnlocked(dwellTable) }
+    }
+
+    private suspend fun writeDwellTableUnlocked(dwellTable: DwellTable) {
         ensureWritable("writeDwellTable")
         if (firmwareInfo?.family != EcuFamily.SPEEDUINO) {
             throw UnsupportedOperationException("Dwell Table only supported on Speeduino")
@@ -3963,6 +4223,11 @@ class EcuClient(
      * @throws IllegalStateException if not connected
      */
     override suspend fun writeAfrTable(afrTable: AfrTable) {
+        ensureWritable("writeAfrTable")
+        withEcuIo { writeAfrTableUnlocked(afrTable) }
+    }
+
+    private suspend fun writeAfrTableUnlocked(afrTable: AfrTable) {
         ensureWritable("writeAfrTable")
         if (firmwareInfo?.family == EcuFamily.MS2 || firmwareInfo?.family == EcuFamily.MEGASPEED) {
             writeMs2AfrTable(afrTable)
@@ -5082,6 +5347,7 @@ class EcuClient(
             )
         }
         val guard = writeGuard ?: return
+        if (MonotonicClock.nowMillis() < writeGuardApprovedUntilMs) return
         if (!guard(operation)) throw WriteNotPermittedException(operation)
     }
 

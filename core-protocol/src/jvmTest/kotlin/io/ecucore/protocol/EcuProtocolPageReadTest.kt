@@ -100,6 +100,33 @@ class EcuProtocolPageReadTest {
     }
 
     @Test
+    fun `modern page read retries when the frame is truncated mid payload`() = runBlocking {
+        // Relato 1.7.1 (CH340): "expected 252 bytes, received 194" - cabeçalho ok, payload incompleto.
+        var calls = 0
+        val c = ScriptedConnection().apply {
+            onSend = {
+                calls++
+                if (calls == 1) listOf(u16(5) + bytes(0, 1)) else listOf(okFrame(page))
+            }
+        }
+        assertContentEquals(page, newProtocol(c, env = true).readPage(3, 0, 4))
+        assertEquals(2, c.sent.size)
+        assertTrue(c.clearCalls > 0)
+    }
+
+    @Test
+    fun `modern page read gives up after repeated truncated frames but not on silence`() {
+        val truncated = ScriptedConnection().apply { onSend = { listOf(u16(5) + bytes(0, 1)) } }
+        assertTrue(msgOf { newProtocol(truncated, env = true).readPage(3, 0, 4) }.contains("Modern response read failed (payload)"))
+        assertEquals(3, truncated.sent.size)
+
+        // sem resposta nenhuma (ECU muda): uma única tentativa
+        val silent = ScriptedConnection()
+        assertTrue(msgOf { newProtocol(silent, env = true).readPage(3, 0, 4) }.contains("Modern response read failed"))
+        assertEquals(1, silent.sent.size)
+    }
+
+    @Test
     fun `modern page read honours transport fallback flag`() = runBlocking {
         // transporte sem leitura modern de config: cai no caminho legacy mesmo pedindo fallback
         val noConfig = ScriptedConnection(modern = true).apply {
