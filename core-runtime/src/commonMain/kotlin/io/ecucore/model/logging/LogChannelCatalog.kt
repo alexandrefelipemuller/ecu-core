@@ -102,6 +102,10 @@ object LogChannelCatalog {
         val s = LogChannelCategory.SENSORS
         put(s, "oil_pressure", 0, "oilPressure", "oilPressure_kpa", "oilPressure_bar")
         put(s, "emap", 1, "emap")
+        put(s, "g_long", 2, "g_long")
+        put(s, "g_lat", 3, "g_lat")
+        put(s, "g_horiz", 4, "g_horiz")
+        put(s, "g_vert", 5, "g_vert")
         val g = LogChannelCategory.GPS_SPEED
         put(g, "speed", 0, "vss", "candidate_speed_kph", "speed", "vehicleSpeedKph")
         put(g, "gps_speed", 1, "gps_speed_kmh")

@@ -45,6 +45,8 @@ data class EcuLiveData(
      * Valores: "battery", "advance", "o2".
      */
     val unavailableChannels: Set<String> = emptySet(),
+    /** Aceleração medida pelo aparelho (acelerômetro); nulo quando não há leitura. */
+    val gForce: GForce? = null,
 ) {
     val isEngineRunning: Boolean
         get() = (engineStatus and 0x01) != 0

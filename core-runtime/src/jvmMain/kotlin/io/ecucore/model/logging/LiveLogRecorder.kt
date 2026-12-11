@@ -1,6 +1,7 @@
 package io.ecucore.model.logging
 
 import io.ecucore.EcuLiveData
+import io.ecucore.GForce
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -120,7 +121,8 @@ data class LiveLogEntry(
     val gpsLatitude: Double?,
     val gpsLongitude: Double?,
     val outputChannelBlockSize: Int,
-    val outputChannelData: ByteArray?
+    val outputChannelData: ByteArray?,
+    val gForce: GForce? = null
 ) {
     companion object {
         fun fromLiveData(liveData: EcuLiveData, timestampMs: Long): LiveLogEntry {
@@ -145,7 +147,8 @@ data class LiveLogEntry(
                 gpsLatitude = liveData.gpsLatitude,
                 gpsLongitude = liveData.gpsLongitude,
                 outputChannelBlockSize = liveData.outputChannelBlockSize,
-                outputChannelData = liveData.outputChannelData?.copyOf()
+                outputChannelData = liveData.outputChannelData?.copyOf(),
+                gForce = liveData.gForce
             )
         }
     }

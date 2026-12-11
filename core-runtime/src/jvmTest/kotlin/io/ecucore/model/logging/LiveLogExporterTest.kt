@@ -1,5 +1,6 @@
 package io.ecucore.model.logging
 
+import io.ecucore.GForce
 import io.ecucore.model.EcuOutputChannels
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -121,6 +122,27 @@ class LiveLogExporterTest {
         assertTrue("rpm" in raw && "gps_speed_kmh" in raw && "gps_location" in raw)
         assertEquals(raw, LiveLogExporter.availableSignals(130))
         assertEquals(LiveLogExporter.FALLBACK_SIGNALS, LiveLogExporter.availableSignals(0))
+    }
+
+    @Test
+    fun `g force columns appear only when recorded and selected`() {
+        val calibrated = entry(0, gps = false).copy(gForce = GForce(0.31, -0.12, 0.33, 0.02))
+        val uncalibrated = entry(100, gps = false).copy(gForce = GForce(null, null, 0.2, 0.0))
+        for (raw in listOf(0, 130)) {
+            val s = snapshot(
+                listOf(calibrated, uncalibrated).map {
+                    it.copy(outputChannelBlockSize = raw, outputChannelData = if (raw > 0) ByteArray(raw) else null)
+                },
+            )
+            val lines = current(LiveLogExportFormat.CSV, s, setOf("g_force")).trim().lines()
+            assertEquals("timestamp_ms,g_long,g_lat,g_horiz,g_vert", lines[0])
+            assertEquals("0,0.31,-0.12,0.33,0.02", lines[1])
+            assertEquals("100,,,0.20,0", lines[2])
+            assertTrue("g_long" !in current(LiveLogExportFormat.CSV, s, setOf("rpm")))
+            val msl = current(LiveLogExportFormat.MSL, s, setOf("g_force")).lines()
+            assertEquals("s\tg\tg\tg\tg", msl[3])
+        }
+        assertTrue("g_long" !in current(LiveLogExportFormat.CSV, snapshot(listOf(entry(0))), emptySet()))
     }
 
     @Test
