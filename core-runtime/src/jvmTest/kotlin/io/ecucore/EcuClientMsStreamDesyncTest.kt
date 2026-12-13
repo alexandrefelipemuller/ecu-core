@@ -72,7 +72,26 @@ class EcuClientMsStreamDesyncTest {
     }
 
     @Test
-    fun `stream que ja comeca implausivel nao e filtrado`() = runBlocking {
+    fun `stream que ja comeca desalinhado ressincroniza ao esvaziar o buffer`() = runBlocking {
+        // O link fica desalinhado até alguém limpar o buffer, sem nenhum frame bom antes.
+        val samples = CopyOnWriteArrayList<EcuLiveData>()
+        val ecu = ClientFakeEcu(ClientFakeEcu.Kind.MS2)
+        val client = EcuClient(ecu, onDataReceived = { samples += it }, onConnectionStateChanged = {}, onError = {})
+        client.connect()
+        val clearsBefore = ecu.clearCalls
+        ecu.onLegacy = { cmd, _ ->
+            if (cmd != 'A') null else if (ecu.clearCalls == clearsBefore) corrupt else good
+        }
+
+        client.startLiveDataStream(10L)
+        withTimeout(15_000L) { while (samples.size < 3) delay(10) }
+        client.stopLiveDataStream()
+
+        assertTrue(samples.all { it.rpm == 900 }, samples.map { it.rpm }.toString())
+    }
+
+    @Test
+    fun `stream que ja comeca implausivel de verdade acaba sendo mostrado`() = runBlocking {
         val samples = streamSamples(frames = { corrupt }, count = 2)
 
         assertTrue(samples.all { it.rpm == 41175 })

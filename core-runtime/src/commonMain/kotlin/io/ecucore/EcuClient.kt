@@ -189,9 +189,6 @@ class EcuClient(
         private const val MS_CONFIG_CHUNK_READ_MAX_ATTEMPTS = 3
         // Espera, ao pausar o stream, pela resposta de live data já em trânsito (ver pauseLiveDataStream).
         private const val STREAM_PAUSE_DRAIN_SETTLE_MS = 120L
-        // Frame MS isolado com >= 3 campos fora de faixa = desalinhado (ver shouldDropImplausibleMsSample).
-        private const val MS_IMPLAUSIBLE_SAMPLE_MIN_SCORE = 3
-        private const val MS_IMPLAUSIBLE_SAMPLE_MAX_CONSECUTIVE_DROPS = 2
         // "unexpected response code=1": código < 0x80 não é erro da ECU, é o 1º byte de outra
         // resposta (0x01 = realtime data, 0x03 = config error no newserial MS).
         private val FOREIGN_RESPONSE_CODE_REGEX = Regex("""unexpected response code=([0-9a-fA-F]{1,2})\b""")
@@ -452,12 +449,7 @@ class EcuClient(
     @Volatile
     private var liveDataStreamStopRequested = false
 
-    /**
-     * Filtro de frame isolado implausível no stream MS (ver [shouldDropImplausibleMsSample]).
-     * `Int.MAX_VALUE` = ainda sem amostra de referência neste stream.
-     */
-    private var lastAcceptedMsSampleScore = Int.MAX_VALUE
-    private var consecutiveDroppedMsSamples = 0
+    private val msSampleGuard = MsStreamSampleGuard()
 
     /** Já recebemos ao menos um frame modern do tamanho exato do OCH nesta conexão. */
     private var fullModernLiveFrameSeen = false
@@ -4880,8 +4872,7 @@ class EcuClient(
         lastLiveDataStreamStartedAtMs = MonotonicClock.nowMillis()
         consecutiveFaultyLiveDataSamples = 0
         pendingLiveDataRecoveryReason = null
-        lastAcceptedMsSampleScore = Int.MAX_VALUE
-        consecutiveDroppedMsSamples = 0
+        msSampleGuard.reset()
 
         streamJob = scope.launch {
             val intervalNs = intervalMs.coerceAtLeast(1L) * 1_000_000L
@@ -5463,18 +5454,7 @@ class EcuClient(
         return StreamSample(null)
     }
 
-    /**
-     * Achado de campo 2026-11 (MicroSquirt "MS2Extra comms342hU", USB, v1.6.7): no meio de um
-     * log estável (secl 293, ~900 rpm, CLT 44 °C) veio UM frame com secl=0, rpm=41175,
-     * bateria=100 V, CLT=-3007 °C e avanço=-2997.7°, e o seguinte já estava normal. O live data
-     * MS vem do 'A' cru (sem cabeçalho nem CRC): bytes sobrando de outra resposta no buffer
-     * desalinham o frame e nada no protocolo acusa. Esse frame ia para dashboard e CSV.
-     *
-     * Só descarta o frame isolado: precisa de uma amostra anterior plausível (score <= 1) e
-     * no máximo [MS_IMPLAUSIBLE_SAMPLE_MAX_CONSECUTIVE_DROPS] descartes seguidos. Um estado
-     * implausível que persiste (bancada sem sensores, chicote solto) passa a ser mostrado,
-     * para o problema real não ficar escondido.
-     */
+    /** Amostra MS implausível é descartada para ressincronizar o link (ver [MsStreamSampleGuard]). */
     private fun shouldDropImplausibleMsSample(liveData: EcuLiveData): Boolean {
         val family = firmwareInfo?.family
         if (family != EcuFamily.MS2 && family != EcuFamily.MEGASPEED && family != EcuFamily.MS3) {
@@ -5482,22 +5462,14 @@ class EcuClient(
         }
         var score = liveDataOutOfRangeScore(liveData)
         if (liveData.advance < -90 || liveData.advance > 90) score++
-        val isolatedSpike = score >= MS_IMPLAUSIBLE_SAMPLE_MIN_SCORE &&
-            lastAcceptedMsSampleScore <= 1 &&
-            consecutiveDroppedMsSamples < MS_IMPLAUSIBLE_SAMPLE_MAX_CONSECUTIVE_DROPS
-        if (isolatedSpike) {
-            consecutiveDroppedMsSamples++
-            Logger.w(TAG, "Frame MS implausível descartado (score=$score rpm=${liveData.rpm} clt=${liveData.coolantTemp})")
-            ConnectionTrace.info(
-                "live_data",
-                "dropped implausible ms frame score=$score secl=${liveData.secl} rpm=${liveData.rpm} " +
-                    "clt=${liveData.coolantTemp} batt=${liveData.batteryVoltage} adv=${liveData.advance}"
-            )
-            return true
-        }
-        consecutiveDroppedMsSamples = 0
-        lastAcceptedMsSampleScore = score
-        return false
+        if (!msSampleGuard.shouldDrop(score)) return false
+        Logger.w(TAG, "Frame MS implausível descartado (score=$score rpm=${liveData.rpm} clt=${liveData.coolantTemp})")
+        ConnectionTrace.info(
+            "live_data",
+            "dropped implausible ms frame score=$score secl=${liveData.secl} rpm=${liveData.rpm} " +
+                "clt=${liveData.coolantTemp} batt=${liveData.batteryVoltage} adv=${liveData.advance}"
+        )
+        return true
     }
 
     private var lastFaultSampleAtMs = 0L
