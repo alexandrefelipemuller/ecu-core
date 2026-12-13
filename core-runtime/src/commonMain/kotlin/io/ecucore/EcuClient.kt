@@ -237,7 +237,9 @@ class EcuClient(
         private var lastGlobalDisconnectAtMs: Long = 0L
     }
 
-    private val protocol = EcuProtocol(connection)
+    internal val protocol = EcuProtocol(connection)
+
+    internal fun clearInput() = connection.clearInputBuffer()
 
     private var _isStreaming = false
     private var streamJob: Job? = null

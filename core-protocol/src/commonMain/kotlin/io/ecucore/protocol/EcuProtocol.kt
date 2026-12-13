@@ -1286,7 +1286,7 @@ class EcuProtocol(
      */
     // Mantém atomicidade send+receive também no caminho modern.
     @JvmSynchronized
-    private fun sendModernCommand(
+    internal fun sendModernCommand(
         cmd: Byte,
         extraPayload: ByteArray,
         maxResponseSize: Int = 2048,
