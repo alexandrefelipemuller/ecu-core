@@ -68,6 +68,8 @@ class Sirius32DdtTransport(
         private const val TAG = "Sirius32DdtTransport"
         private const val COMMAND_TIMEOUT_MS = 1500L
         private const val BUS_INIT_TIMEOUT_MS = 9000L
+        /** Só o endereço a 5 baud leva 2 s; qualquer byte enviado antes do fim aborta o init. */
+        private const val KLINE_INIT_TIMEOUT_MS = 6000L
         private const val CYCLE_MIN_MS = 250L
     }
 
@@ -130,7 +132,9 @@ class Sirius32DdtTransport(
             "ATSH81${ecuAddress}F1", "ATWM81${ecuAddress}F13E", "ATSW96", "ATIB10", "ATAT0", "ATSTFF",
         )
         val proto = if (mode == "slow") listOf("ATSP4", "ATIIA$ecuAddress", "ATSI") else listOf("ATSP5", "ATFI")
-        (common + proto + listOf("ATAT1")).forEach { sendLocked(it) }
+        (common + proto + listOf("ATAT1")).forEach {
+            sendLocked(it, if (it == "ATSI" || it == "ATFI") KLINE_INIT_TIMEOUT_MS else COMMAND_TIMEOUT_MS)
+        }
     }
 
     /** Tenta as sessões do perfil; aceita a primeira que responder `50 xx`. */

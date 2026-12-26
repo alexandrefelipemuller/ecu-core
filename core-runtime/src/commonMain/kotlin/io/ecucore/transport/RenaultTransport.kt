@@ -143,6 +143,7 @@ class RenaultTransport(
         onError = onError,
         profileStore = obd2ProfileStore,
         diagnosticsSink = diagnosticsSink,
+        vehicleMakeHint = { "Renault" },
     )
     private var cachedFirmwareInfo: FirmwareInfo? = null
     private var detectedSession: RenaultDetection? = null

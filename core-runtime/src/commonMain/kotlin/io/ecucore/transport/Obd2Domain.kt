@@ -234,3 +234,37 @@ fun isDtcClearAcknowledged(response: String): Boolean {
     if (negativeResponse) return false
     return bytes.contains(0x44)
 }
+
+/**
+ * Extrai os DTCs de uma resposta UDS `59 02 <máscara>` (registros de 4 bytes: DTC de 3 bytes +
+ * status) lida com ATH0, inclusive multi-frame ("00B", "0:5902...", "1:..."). Ativo = confirmado
+ * (bit 3) ou falhando agora (bit 0); pendente = bit 2 sem nenhum dos dois.
+ * null = a ECU não deu resposta positiva.
+ */
+fun parseUdsDtcResponse(response: String, status: DtcStatus): List<DtcCode>? {
+    val lines = response.uppercase().replace(">", "").split('\r', '\n')
+        .map { line -> line.filterNot { it.isWhitespace() } }
+    val length = lines.firstOrNull { Regex("[0-9A-F]{3}").matches(it) }?.toInt(16)
+    val bytes = lines
+        .map { it.replace(Regex("^[0-9A-F]:"), "") }
+        .filter { it.length % 2 == 0 && Regex("[0-9A-F]+").matches(it) }
+        .flatMap { it.chunked(2) }
+        .map { it.toInt(16) }
+    val start = bytes.windowed(2, 1).indexOfFirst { it[0] == 0x59 && it[1] == 0x02 }
+    if (start < 0) return null
+    // O comprimento ISO-TP descarta os bytes de preenchimento do último frame.
+    val message = bytes.drop(start).let { if (length != null) it.take(length) else it }
+    return message.drop(3).chunked(4)
+        .filter { it.size == 4 && (it[0] != 0 || it[1] != 0) }
+        .filter {
+            val active = (it[3] and 0x09) != 0
+            if (status == DtcStatus.ACTIVE) active else !active && (it[3] and 0x04) != 0
+        }
+        .map { decodeDtc(it[0], it[1]) }
+        .distinct()
+        .map { DtcCode(code = it, description = DtcDescriptions.lookup(it), status = status) }
+}
+
+/** `54` = falhas apagadas; tolera um `7F 14 78` (resposta pendente) antes da confirmação. */
+fun isUdsClearAcknowledged(response: String): Boolean =
+    response.replace(">", "").split('\r', '\n').any { it.filterNot { c -> c.isWhitespace() } == "54" }

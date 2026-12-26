@@ -24,6 +24,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -89,6 +90,7 @@ class Obd2Transport(
         private const val FIRMWARE_SIGNATURE = "OBD2 ELM327"
         private const val OBD2_PRECHECK_PID = "0100"
         private const val J1850_LAST_MODEL_YEAR = 2008
+        private const val RENAULT_UDS_TIMEOUT_MS = 3_000L
         private const val FAILURE_EXPLORATION_BUDGET_MS = 90_000L
         // Auto por último: a busca do ELM é a mais lenta e cobre o que os fixos não pegarem.
         private val FAILURE_EXPLORATION_PROTOCOLS = listOf("6", "8", "7", "9", "1", "2", "3", "4", "5", "0")
@@ -874,16 +876,12 @@ class Obd2Transport(
         )
 
         fun looksPositive(response: String): Boolean {
-            val normalized = response.uppercase()
-            if (Regex("\\b7F\\s*[0-9A-F]{2}\\s*[0-9A-F]{2}\\b").containsMatchIn(normalized)) {
-                // Negative response (KWP2000/UDS "7F <service> <code>") — the ECU
-                // answered but explicitly rejected the request. Not a positive hit.
-                return false
-            }
-            return normalized.contains("49 02") ||
-                normalized.contains("49 00") ||
-                normalized.contains("62 12 01") ||
-                ("NO DATA" !in normalized && "BUS INIT" !in normalized && "CAN ERROR" !in normalized && "ERROR" !in normalized)
+            // Só vale resposta positiva de verdade. Antes, qualquer texto fora de uma lista de
+            // erros contava ("UNABLE TO CONNECT", "?", vazio): o app dizia "conectado" sem
+            // nenhuma ECU respondendo e a exploração pós-falha nunca era oferecida.
+            // Os comandos rodam com ATS0, então a comparação ignora espaços.
+            val compact = response.uppercase().filterNot { it.isWhitespace() }
+            return listOf("4902", "4900", "621201").any { it in compact }
         }
 
         ioMutex.withLock {
@@ -1318,23 +1316,73 @@ class Obd2Transport(
     override suspend fun readDtcCodes(): List<DtcCode> {
         val response = runCatching {
             ioMutex.withLock { sendCommand("03", timeoutMs = currentFlags.preflightTimeoutMs + 1200L) }
-        }.getOrNull() ?: return emptyList()
-        return parseDtcResponse(response, DtcStatus.ACTIVE)
+        }.getOrElse { if (it is CancellationException) throw it else "" }
+        val standard = parseDtcResponse(response, DtcStatus.ACTIVE)
+        val renault = readRenaultUdsDtcs(DtcStatus.ACTIVE)
+        // "Sem resposta" não pode aparecer como "sem falhas". NO DATA continua valendo como
+        // lista vazia: é o que o K4M real responde ao modo 03 sem falhas.
+        if (renault == null && isEcuSilent(response)) {
+            throw IllegalStateException("a central não respondeu à leitura de falhas (${compactElmResponse(response) ?: "sem resposta"})")
+        }
+        return (standard + renault.orEmpty()).distinctBy { it.code }
     }
 
     override suspend fun readPendingDtcCodes(): List<DtcCode> {
         val response = runCatching {
             ioMutex.withLock { sendCommand("07", timeoutMs = currentFlags.preflightTimeoutMs + 1200L) }
         }.getOrNull() ?: return emptyList()
-        return parseDtcResponse(response, DtcStatus.PENDING)
+        return (parseDtcResponse(response, DtcStatus.PENDING) + readRenaultUdsDtcs(DtcStatus.PENDING).orEmpty())
+            .distinctBy { it.code }
     }
 
     override suspend fun clearDtcCodes(): Boolean {
         val response = runCatching {
             ioMutex.withLock { sendCommand("04", timeoutMs = currentFlags.preflightTimeoutMs + 1200L) }
-        }.getOrNull() ?: return false
-        return isDtcClearAcknowledged(response)
+        }.getOrElse { if (it is CancellationException) throw it else "" }
+        // Modo 04 só cobre as falhas de emissões; as do fabricante saem pelo 14 FF FF FF.
+        val renaultCleared = withRenaultUdsSession { isUdsClearAcknowledged(sendCommand("14FFFFFF", RENAULT_UDS_TIMEOUT_MS)) }
+        return isDtcClearAcknowledged(response) || renaultCleared == true
     }
+
+    private fun isEcuSilent(response: String): Boolean {
+        val normalized = response.uppercase()
+        return normalized.replace(">", "").isBlank() || "UNABLE TO CONNECT" in normalized || "ERROR" in normalized
+    }
+
+    private suspend fun readRenaultUdsDtcs(status: DtcStatus): List<DtcCode>? =
+        withRenaultUdsSession { parseUdsDtcResponse(sendCommand("1902AF", RENAULT_UDS_TIMEOUT_MS), status) }
+
+    /**
+     * Sessão de diagnóstico Renault via UDS (perfil DDT2000 `EMS312X`: CAN 500k, 7E0/7E8,
+     * sessão `10 C0`). Ainda não validado em carro. Devolve null fora de Renault em CAN
+     * 11-bit/500k ou quando a central não aceita a sessão. O header funcional é restaurado no fim.
+     */
+    private suspend fun <T> withRenaultUdsSession(block: suspend () -> T?): T? {
+        if (!isRenaultVehicle()) return null
+        return ioMutex.withLock {
+            try {
+                if (!sendCommand("ATDPN", 1_200L).replace(">", "").trim().endsWith("6")) return@withLock null
+                try {
+                    sendCommand("ATSH7E0", 1_200L)
+                    val session = sendCommand("10C0", RENAULT_UDS_TIMEOUT_MS).uppercase().filterNot { it.isWhitespace() }
+                    if ("50C0" in session) block() else null
+                } finally {
+                    withContext(NonCancellable) {
+                        runCatching { sendCommand("1081", 1_200L) }
+                        runCatching { sendCommand("ATSH7DF", 1_200L) }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagnosticsSink.log("elm327", "renault_uds", "failed=${e.message ?: e::class.simpleName}")
+                null
+            }
+        }
+    }
+
+    private fun isRenaultVehicle(): Boolean =
+        vehicleBrandHint == VehicleBrandHint.RENAULT || vehicleMakeHint()?.trim().equals("renault", ignoreCase = true)
 
     private suspend fun readResponse(timeoutMs: Long): String {
         val deadline = MonotonicClock.nowMillis() + timeoutMs
@@ -1488,6 +1536,25 @@ class Obd2Transport(
         runCatching {
             ioMutex.withLock {
                 runCatching { connection.clearInputBuffer() }
+                if (isRenaultVehicle()) {
+                    // Só leitura, no endereço físico da injeção: a varredura abaixo usa só o 0100
+                    // funcional, que não diz nada sobre centrais que só falam o dialeto Renault.
+                    // Antes da varredura para não ser cortado pelo limite de tempo; o ATD dela
+                    // desfaz esta configuração.
+                    val kline = listOf("ATD", "ATE0", "ATL0", "ATH1", "ATSH817AF1", "ATSTFF")
+                    for ((key, init) in listOf(
+                        "rn_slow" to listOf("ATSP4", "ATIIA7A", "ATSI"),
+                        "rn_fast" to listOf("ATSP5", "ATFI"),
+                    )) {
+                        (kline + init.dropLast(1)).forEach { runCatching { sendCommand(it, 1_200L) } }
+                        probe("${key}_init", init.last(), 6_000L)
+                        probe("${key}_id", "2180", 6_000L)
+                        probe("${key}_dtc", "17FF00", 3_000L)
+                    }
+                    listOf("ATD", "ATE0", "ATL0", "ATH1", "ATSP6", "ATSH7E0").forEach { runCatching { sendCommand(it, 1_200L) } }
+                    probe("rn_can_id", "2180", 3_000L)
+                    probe("rn_can_dtc", "1902AF", 3_000L)
+                }
                 // Headers ligados de propósito: o endereço da ECU que responde (7E8, 48 6B...)
                 // identifica protocolo/fabricante melhor que o payload.
                 for (setup in listOf("ATD", "ATE0", "ATS1", "ATL0", "ATH1", "ATAT1", "ATST FF")) {
