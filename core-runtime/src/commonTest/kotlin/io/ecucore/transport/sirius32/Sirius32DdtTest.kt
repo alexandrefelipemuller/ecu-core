@@ -1,5 +1,6 @@
 package io.ecucore.transport.sirius32
 
+import io.ecucore.transport.DtcClearResult
 import io.ecucore.transport.DtcStatus
 import io.ecucore.transport.ScriptedElmConnection
 import kotlinx.coroutines.test.runTest
@@ -82,7 +83,7 @@ class Sirius32DdtTest {
 
     private fun ddtEcu(): (String) -> String? = { cmd ->
         when (cmd) {
-            "2180" -> hex(0x61, 0x80, 1, 2, 3, 4, 5, 6, 7, 0x19, 0x30, 0x30, 0x31, 0, 0, 0, 0, 0, 0xA3, 0x00, 0, 0, 0, 0, 0)
+            "2180" -> hex(0x61, 0x80, 1, 2, 3, 4, 5, 6, 7, 0x19, 0x30, 0x30, 0x31, 0, 0, 0, 0, 0xE0, 0xA3, 0x00, 0, 0, 0, 0, 0)
             "10A0" -> hex(0x50, 0xA0)
             "140000", "14FF00" -> hex(0x54, 0x00, 0x00)
             "11FF" -> hex(0x51, 0xFF)
@@ -138,5 +139,131 @@ class Sirius32DdtTest {
         assertTrue(report.contains("2180"))
         // nada de reset (11), apagar falhas (14), atuadores (30-32) no teste
         assertTrue(conn.commands.none { it.startsWith("11") || it.startsWith("14") || it.startsWith("3") && !it.startsWith("3E") })
+    }
+
+    private fun ident(program: Int) = IntArray(26).also {
+        it[0] = 0x61; it[1] = 0x80; it[7] = 0x19; it[17] = program; it[18] = 0xA3
+    }
+
+    private suspend fun clearWith(program: Int, replies: Map<String, String>): Pair<Sirius32DdtTransport, DtcClearResult> {
+        val base = ddtEcu()
+        val conn = ScriptedElmConnection { if (it == "2180") hex(*ident(program)) else replies[it] ?: base(it) }
+        val t = Sirius32DdtTransport(conn, onDataReceived = {}, onConnectionStateChanged = {}, onError = {})
+        t.connect()
+        return t to t.clearDtcCodesDetailed()
+    }
+
+    @Test
+    fun clearResultReflectsWhatTheEcuConfirmed() = runTest {
+        val no = hex(0x7F, 0x14, 0x22)
+        assertEquals(DtcClearResult.CLEARED, clearWith(0xE0, emptyMap()).second)
+        assertEquals(DtcClearResult.PARTIAL, clearWith(0xE0, mapOf("14FF00" to no)).second)
+        assertEquals(DtcClearResult.REFUSED, clearWith(0xE0, mapOf("140000" to no, "14FF00" to no)).second)
+        assertEquals(DtcClearResult.NO_RESPONSE, clearWith(0xE0, mapOf("140000" to "", "14FF00" to "")).second)
+        // EMS3134 só define 14 FF 00: a recusa do outro comando não é limpeza parcial.
+        assertEquals(DtcClearResult.CLEARED, clearWith(0xEA, mapOf("140000" to no)).second)
+        assertEquals(DtcClearResult.CLEARED, clearWith(0xE0, mapOf("140000" to "7F 14 78\r54 00 00\r\r>")).second)
+    }
+
+    @Test
+    fun refusedClearReopensSessionOnce() = runTest {
+        var tries = 0
+        val base = ddtEcu()
+        val conn = ScriptedElmConnection {
+            when (it) {
+                "2180" -> hex(*ident(0xE0))
+                "140000" -> if (tries++ == 0) hex(0x7F, 0x14, 0x80) else hex(0x54, 0, 0)
+                else -> base(it)
+            }
+        }
+        val t = Sirius32DdtTransport(conn, onDataReceived = {}, onConnectionStateChanged = {}, onError = {})
+        t.connect()
+        assertEquals(DtcClearResult.CLEARED, t.clearDtcCodesDetailed())
+        assertEquals(2, conn.commands.count { it == "10A0" })
+    }
+
+    @Test
+    fun warnsOnlyWhenFaultLayoutIsNotEms3132() = runTest {
+        assertFalse(clearWith(0xE0, emptyMap()).first.isDtcProfileUnverified())
+        val (t, _) = clearWith(0xEA, emptyMap())
+        assertTrue(t.isDtcProfileUnverified())
+        assertEquals("00EA", t.dtcSupportInfo()["program"])
+        assertEquals("A300", t.dtcSupportInfo()["version"])
+    }
+
+    @Test
+    fun presentAndStoredFaultsAreDistinguished() {
+        fun fault(present: Boolean) = Sirius32Fault(1, "TPS", present, stored = true, milOn = false, symptoms = emptyList())
+        val faults = listOf(fault(true), fault(false))
+        assertEquals(listOf(DtcStatus.PRESENT), Sirius32Ddt.faultsToDtcCodes(faults, DtcStatus.ACTIVE).map { it.status })
+        assertEquals(listOf(DtcStatus.STORED), Sirius32Ddt.faultsToDtcCodes(faults, DtcStatus.PENDING).map { it.status })
+    }
+
+    /** 5NR (programa 0024) como no Clio de campo: recusa a limpeza fora da sessão 10 C0 ou com init lento. */
+    private fun marelli(needsFastInit: Boolean, frames: Map<String, String> = emptyMap()): ScriptedElmConnection {
+        var session = ""
+        var fast = false
+        var cleared = false
+        return ScriptedElmConnection { cmd ->
+            frames[cmd] ?: when (cmd) {
+                "ATSI" -> { fast = false; "OK\r\r>" }
+                "ATFI" -> { fast = true; "OK\r\r>" }
+                "2180" -> hex(*ident(0x24))
+                "10A0", "10C0" -> { session = cmd; hex(0x50, cmd.substring(2).toInt(16)) }
+                "17FF00" -> if (cleared) hex(0x57, 0) else hex(0x57, 2, 0x10, 0x7E, 0x65, 0x10, 0x6C, 0x41)
+                "14FF00" -> if (session == "10C0" && (fast || !needsFastInit)) {
+                    cleared = true
+                    hex(0x54, 0xFF, 0)
+                } else hex(0x7F, 0x14, 0x22)
+                else -> if (cmd.startsWith("AT")) "OK\r\r>" else "NO DATA\r\r>"
+            }
+        }
+    }
+
+    @Test
+    fun marelli5nrReadsEcuDtcListAndClearsIt() = runTest {
+        for (needsFast in listOf(false, true)) {
+            val conn = marelli(needsFast)
+            val t = Sirius32DdtTransport(conn, onDataReceived = {}, onConnectionStateChanged = {}, onError = {})
+            t.connect()
+            val present = t.readDtcCodes().single()
+            assertEquals("P107E", present.code)
+            assertEquals("Aprendizado da borboleta (TBI) (no batente máximo)", present.description)
+            assertEquals(DtcStatus.PRESENT, present.status)
+            assertEquals("P106C" to DtcStatus.STORED, t.readPendingDtcCodes().single().let { it.code to it.status })
+            assertFalse(t.isDtcProfileUnverified())
+            assertEquals(DtcClearResult.CLEARED, t.clearDtcCodesDetailed())
+            assertTrue(t.readDtcCodes().isEmpty() && t.readPendingDtcCodes().isEmpty())
+            assertFalse("140000" in conn.commands)
+            assertEquals(needsFast, "ATFI" in conn.commands)
+        }
+    }
+
+    @Test
+    fun marelli5nrBlocksSiriusActuatorsAndFailsLoudlyWithoutDtcAnswer() = runTest {
+        val conn = marelli(false, mapOf("17FF00" to "NO DATA\r\r>"))
+        val t = Sirius32DdtTransport(conn, onDataReceived = {}, onConnectionStateChanged = {}, onError = {})
+        t.connect()
+        assertTrue(runCatching { t.readDtcCodes() }.isFailure)
+        assertTrue(runCatching { t.startActuator(Sirius32Actions.Actuator.FAN_HIGH, 1) }.isFailure)
+        assertTrue(runCatching { t.resetAdaptive(Sirius32Actions.AdaptiveReset.ALL) }.isFailure)
+        assertTrue(conn.commands.none { it.startsWith("30") || it.startsWith("11") || it.startsWith("31") })
+    }
+
+    @Test
+    fun parsesRealDtcListFrom5nrFamilyCapture() {
+        val list = assertNotNull(Marelli5nrDdt.parseDtcList("57060638FE0120610120630220610220620120E3", withNames = false))
+        assertEquals(listOf("P0638", "P0120", "P0120", "P0220", "P0220", "P0120"), list.map { it.code })
+        assertTrue(list.all { it.status == DtcStatus.PRESENT })
+        assertEquals(null, Marelli5nrDdt.parseDtcList("57060638FE", withNames = false))
+    }
+
+    @Test
+    fun decodesMarelli5nrLiveData() {
+        val a0 = MutableList(26) { 0 }.also {
+            it[0] = 0x61; it[1] = 0xA0; it[7] = 0x0D; it[8] = 0x48; it[9] = 138; it[11] = 130; it[12] = 65; it[16] = 64
+        }
+        val live = assertNotNull(Marelli5nrDdt.liveData(a0))
+        assertEquals(listOf(850, 90, 25, 100), listOf(live.rpm, live.coolantTemp, live.intakeTemp, live.mapPressure))
     }
 }

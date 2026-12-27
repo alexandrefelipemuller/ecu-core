@@ -301,7 +301,28 @@ object Sirius32Ddt {
 
     fun faultsToDtcCodes(faults: List<Sirius32Fault>, status: DtcStatus): List<DtcCode> =
         faults.filter { if (status == DtcStatus.ACTIVE) it.present else it.stored && !it.present }
-            .map { DtcCode(code = it.code, description = it.description, status = status) }
+            .map {
+                val shown = if (it.present) DtcStatus.PRESENT else DtcStatus.STORED
+                DtcCode(code = it.code, description = it.description, status = shown)
+            }
+
+    /**
+     * Código do programa na identificação (`21 80`, bytes 17-18). As posições dos bits de falha
+     * foram comparadas entre os perfis DDT: EMS3132 (00E0/00E1) é praticamente idêntica; EMS3130
+     * (00EB) e EMS3134 (00E5/00E9/00EA) reaproveitam dezenas de bits para outras falhas.
+     */
+    fun programCode(identification: List<Int>): String? =
+        identification.takeIf { it.size >= 18 }?.let { hex2(it[16]) + hex2(it[17]) }
+
+    fun isFaultLayoutVerified(program: String?): Boolean = program == "00E0" || program == "00E1"
+
+    /** Comandos de limpeza que o perfil de cada família define; null = família desconhecida. */
+    fun requiredClearCommands(program: String?): Set<String>? = when (program) {
+        "00E0", "00E1" -> setOf("140000", "14FF00")
+        "00EB" -> setOf("140000")
+        "00E5", "00E9", "00EA", "0024", "0025" -> setOf("14FF00")
+        else -> null
+    }
 
     // ---- Identificação (21 80) ---------------------------------------------------
 

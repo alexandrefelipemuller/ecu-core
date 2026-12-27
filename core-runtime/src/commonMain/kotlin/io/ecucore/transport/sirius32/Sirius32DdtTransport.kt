@@ -10,6 +10,7 @@ import io.ecucore.model.TableDefinitions
 import io.ecucore.shared.Logger
 import io.ecucore.shared.MonotonicClock
 import io.ecucore.transport.ConnectionDiagnosticsSink
+import io.ecucore.transport.DtcClearResult
 import io.ecucore.transport.DtcCode
 import io.ecucore.transport.DtcStatus
 import io.ecucore.transport.EcuTransport
@@ -80,6 +81,13 @@ class Sirius32DdtTransport(
     @Volatile private var connected = false
     @Volatile private var cachedFirmwareInfo: FirmwareInfo? = null
     private var lastSample: EcuLiveData? = null
+    @Volatile private var programCode: String? = null
+    /** A última lista de falhas veio pronta da central (`17 FF 00`), sem depender do layout de bits. */
+    @Volatile private var dtcListFromEcu = false
+    private val isMarelli: Boolean get() = Marelli5nrDdt.matches(programCode)
+    private val isSiriusVerified: Boolean get() = Sirius32Ddt.isFaultLayoutVerified(programCode)
+    private var initMode = "slow"
+    @Volatile private var supportInfo: Map<String, String> = emptyMap()
 
     // ---- Conexão ------------------------------------------------------------------
 
@@ -96,7 +104,18 @@ class Sirius32DdtTransport(
                     initElmLocked(mode)
                     // 21 80 (identificação) é a sonda: só uma ECU no dialeto certo responde 61 80.
                     val id = sendLocked("2180", BUS_INIT_TIMEOUT_MS)
-                    if (Sirius32Ddt.trameBytes(0x80, id) != null) { ok = true; break }
+                    val idBytes = Sirius32Ddt.trameBytes(0x80, id)
+                    if (idBytes != null) {
+                        programCode = Sirius32Ddt.programCode(idBytes)
+                        supportInfo = buildMap {
+                            put("program", programCode ?: "-")
+                            if (idBytes.size >= 20) put("version", hex2(idBytes[18]) + hex2(idBytes[19]))
+                            if (idBytes.size >= 8) put("diag", hex2(idBytes[7]))
+                        }
+                        ok = true
+                        initMode = mode
+                        break
+                    }
                     investigationRecorder?.info("connect", "init=$mode sem resposta 61 80: ${id.take(80)}")
                 }
                 if (!ok) throw IllegalStateException("Sirius 32 (DDT): a central não respondeu a 21 80")
@@ -104,8 +123,8 @@ class Sirius32DdtTransport(
                 openSessionLocked()
             }
             cachedFirmwareInfo = FirmwareInfo(
-                signature = "Siemens Sirius 32 (EMS3132) KWP2000/DDT",
-                productString = "SIRIUS32",
+                signature = if (isMarelli) "Magneti Marelli 5NR KWP2000/DDT" else "Siemens Sirius 32 (EMS3132) KWP2000/DDT",
+                productString = if (isMarelli) "MARELLI_5NR" else "SIRIUS32",
                 era = FirmwareEra.LEGACY,
                 family = EcuFamily.UNKNOWN,
                 capabilities = EcuCapabilities(
@@ -139,7 +158,9 @@ class Sirius32DdtTransport(
 
     /** Tenta as sessões do perfil; aceita a primeira que responder `50 xx`. */
     private suspend fun openSessionLocked() {
-        for (s in listOf(Sirius32Actions.Session.STUDIES, Sirius32Actions.Session.AFTER_SALES)) {
+        // Fora da EMS3132 os perfis usam 10 C0; a sessão de estudos (10 A0) pode recusar a limpeza.
+        val sessions = listOf(Sirius32Actions.Session.STUDIES, Sirius32Actions.Session.AFTER_SALES)
+        for (s in if (isSiriusVerified) sessions else sessions.reversed()) {
             val r = sendLocked("10${hex2(s.code)}")
             if (positive(r, 0x50)) {
                 investigationRecorder?.info("session", "sessão ${s.label} (${hex2(s.code)}) aberta")
@@ -191,6 +212,13 @@ class Sirius32DdtTransport(
     }
 
     private suspend fun pollLiveOnce() {
+        if (isMarelli) {
+            val a0 = ioMutex.withLock { Sirius32Ddt.trameBytes(0xA0, sendLocked("21A0")) }
+            val sample = a0?.let(Marelli5nrDdt::liveData) ?: throw IllegalStateException("5NR: sem resposta 61 A0")
+            lastSample = sample
+            onDataReceived(sample)
+            return
+        }
         val (a2, a4) = ioMutex.withLock {
             val first = Sirius32Ddt.trameBytes(0xA2, sendLocked("21A2"))
                 ?: throw IllegalStateException("Sirius 32: sem resposta 61 A2")
@@ -243,12 +271,39 @@ class Sirius32DdtTransport(
         Sirius32Ddt.identification(bytes)
     }
 
-    override suspend fun readFaults(): List<Sirius32Fault> = ioMutex.withLock {
+    /** Os trames e comandos `11`/`30`/`31` abaixo são da EMS3132: noutra central fariam outra coisa. */
+    private fun requireSirius() = check(isSiriusVerified) {
+        "Esta central (programa ${programCode ?: "-"}) não é a Sirius 32 EMS3132; a função foi bloqueada por segurança."
+    }
+
+    override suspend fun readFaults(): List<Sirius32Fault> {
+        check(!isMarelli) { "Esta central é uma Magneti Marelli 5NR. Use a tela Códigos de falha." }
+        return readBitFaults()
+    }
+
+    /** Falhas da `17 FF 00`; null = usar o layout de bits da Sirius 32. */
+    private suspend fun readEcuDtcList(): List<DtcCode>? {
+        if (isSiriusVerified) return null
+        val response = ioMutex.withLock { sendLocked("17FF00") }
+        supportInfo = supportInfo + ("dtc_list" to response.replace(Regex("[\\s>]+"), " ").trim().take(120))
+        val list = compactLines(response).firstNotNullOfOrNull { Marelli5nrDdt.parseDtcList(it, withNames = isMarelli) }
+        dtcListFromEcu = list != null
+        check(list != null || !isMarelli) { "5NR: a central não respondeu à leitura de falhas (17 FF 00)" }
+        return list
+    }
+
+    private suspend fun readDtcs(status: DtcStatus): List<DtcCode> {
+        val shown = if (status == DtcStatus.ACTIVE) DtcStatus.PRESENT else DtcStatus.STORED
+        return readEcuDtcList()?.filter { it.status == shown } ?: Sirius32Ddt.faultsToDtcCodes(readBitFaults(), status)
+    }
+
+    private suspend fun readBitFaults(): List<Sirius32Fault> = ioMutex.withLock {
         val frames = HashMap<Int, List<Int>>()
         for (id in Sirius32Ddt.FAULT_FRAME_IDS) {
             val r = sendLocked("21${hex2(id)}")
             Sirius32Ddt.trameBytes(id, r)?.let { frames[id] = it }
         }
+        supportInfo = supportInfo + frames.map { (id, b) -> "f${hex2(id)}" to b.joinToString("") { hex2(it) } }
         if (frames.isEmpty()) {
             throw IllegalStateException("Sirius 32: nenhum trame de falhas respondeu (21 A0/A1/AC/AD/AF)")
         }
@@ -256,24 +311,67 @@ class Sirius32DdtTransport(
     }
 
     override suspend fun readFrame(id: Int): Map<String, String> = ioMutex.withLock {
+        check(!isMarelli) { "Os trames desta tela são da Sirius 32; esta central é uma Magneti Marelli 5NR." }
         val frame = Sirius32Ddt.frames[id] ?: throw IllegalArgumentException("Trame desconhecido: ${hex2(id)}")
         val bytes = Sirius32Ddt.trameBytes(id, sendLocked("21${hex2(id)}"))
             ?: throw IllegalStateException("Sirius 32: sem resposta ao trame 21 ${hex2(id)}")
         Sirius32Ddt.decodeFrame(frame, bytes)
     }
 
-    override suspend fun clearFaults(): Boolean = ioMutex.withLock {
+    override suspend fun clearFaults(): Boolean =
+        clearDtcCodesDetailed().let { it == DtcClearResult.CLEARED || it == DtcClearResult.PARTIAL }
+
+    override suspend fun clearDtcCodesDetailed(): DtcClearResult = ioMutex.withLock {
         // EOBD e fora do EOBD são memórias separadas no perfil (tipo 0x00 / 0xFF).
-        val eobd = positive(sendLocked("140000"), 0x54)
-        val other = positive(sendLocked("14FF00"), 0x54)
-        eobd || other
+        val commands = if (isMarelli) listOf("14FF00") else listOf("140000", "14FF00")
+        if (!isSiriusVerified) openSessionLocked()
+        val responses = commands.associateWith { command ->
+            val first = sendLocked(command)
+            if (isClearAcknowledged(first) || !isNegative(first)) first else {
+                // A sessão pode ter expirado sem leituras em andamento: reabre e tenta mais uma vez.
+                openSessionLocked()
+                sendLocked(command)
+            }
+        }.toMutableMap()
+        if (isMarelli && initMode == "slow" && responses.values.none(::isClearAcknowledged)) {
+            // O perfil da 5NR usa fast init: encerra a comunicação, reinicia assim e tenta de novo.
+            sendLocked("82")
+            initElmLocked("fast")
+            if (Sirius32Ddt.trameBytes(0x80, sendLocked("2180", BUS_INIT_TIMEOUT_MS)) != null) {
+                initMode = "fast"
+                openSessionLocked()
+                responses["14FF00"] = sendLocked("14FF00")
+            } else {
+                initElmLocked("slow")
+                sendLocked("2180", BUS_INIT_TIMEOUT_MS)
+                openSessionLocked()
+            }
+        }
+        supportInfo = supportInfo + responses.map { (c, r) -> "clear_$c" to r.replace(Regex("[\\s>]+"), " ").trim().take(60) }
+        val confirmed = responses.filterValues(::isClearAcknowledged).keys
+        val required = Sirius32Ddt.requiredClearCommands(programCode)
+        when {
+            confirmed.isEmpty() ->
+                if (responses.values.any(::isNegative)) DtcClearResult.REFUSED else DtcClearResult.NO_RESPONSE
+            required == null || confirmed.containsAll(required) -> DtcClearResult.CLEARED
+            else -> DtcClearResult.PARTIAL
+        }
     }
 
+    private fun compactLines(response: String): List<String> =
+        response.uppercase().replace(">", "").split('\r', '\n').map { line -> line.filterNot { it.isWhitespace() } }
+
+    /** Aceita um `7F 14 78` (resposta pendente) antes do `54`. */
+    private fun isClearAcknowledged(response: String): Boolean = compactLines(response).any { it.startsWith("54") }
+    private fun isNegative(response: String): Boolean = compactLines(response).any { it.startsWith("7F14") }
+
     override suspend fun resetAdaptive(reset: Sirius32Actions.AdaptiveReset): Boolean = ioMutex.withLock {
+        requireSirius()
         positive(sendLocked(Sirius32Actions.adaptiveResetRequest(reset)), 0x51)
     }
 
     override suspend fun runSpecialFunction(function: Sirius32Actions.SpecialFunction): Boolean = ioMutex.withLock {
+        requireSirius()
         positive(sendLocked(Sirius32Actions.specialFunctionRequest(function)), 0x71)
     }
 
@@ -282,6 +380,7 @@ class Sirius32DdtTransport(
     }
 
     override suspend fun startActuator(actuator: Sirius32Actions.Actuator, cycles: Int): Boolean = ioMutex.withLock {
+        requireSirius()
         positive(sendLocked(Sirius32Actions.outputStartRequest(actuator, cycles)), 0x70)
     }
 
@@ -291,9 +390,11 @@ class Sirius32DdtTransport(
 
     // Obd2DiagnosticsCapable (tela de códigos existente)
     override fun isDiagnosticsAvailable(): Boolean = isConnected()
-    override suspend fun readDtcCodes(): List<DtcCode> = Sirius32Ddt.faultsToDtcCodes(readFaults(), DtcStatus.ACTIVE)
-    override suspend fun readPendingDtcCodes(): List<DtcCode> = Sirius32Ddt.faultsToDtcCodes(readFaults(), DtcStatus.PENDING)
+    override suspend fun readDtcCodes(): List<DtcCode> = readDtcs(DtcStatus.ACTIVE)
+    override suspend fun readPendingDtcCodes(): List<DtcCode> = readDtcs(DtcStatus.PENDING)
     override suspend fun clearDtcCodes(): Boolean = clearFaults()
+    override fun isDtcProfileUnverified(): Boolean = !isSiriusVerified && !dtcListFromEcu && !isMarelli
+    override fun dtcSupportInfo(): Map<String, String> = supportInfo
 
     // ---- Teste de compatibilidade (somente leitura) ------------------------------------
 

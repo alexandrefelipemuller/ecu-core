@@ -380,6 +380,9 @@ class RenaultTransport(
     override suspend fun clearDtcCodes(): Boolean =
         if (isSirius32()) sirius32ClearDtcCodes() else obd2Delegate.clearDtcCodes()
 
+    override suspend fun clearDtcCodesDetailed(): DtcClearResult =
+        if (isSirius32()) super.clearDtcCodesDetailed() else obd2Delegate.clearDtcCodesDetailed()
+
     private fun onDelegateData(sample: EcuLiveData) {
         lastSaeSample = sample
         val applied = applyOverlay(sample)

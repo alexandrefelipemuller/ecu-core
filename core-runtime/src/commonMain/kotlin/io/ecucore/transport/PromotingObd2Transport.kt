@@ -323,6 +323,15 @@ class PromotingObd2Transport(
     override suspend fun clearDtcCodes(): Boolean =
         (selected() as? Obd2DiagnosticsCapable)?.clearDtcCodes() ?: false
 
+    override suspend fun clearDtcCodesDetailed(): DtcClearResult =
+        (selected() as? Obd2DiagnosticsCapable)?.clearDtcCodesDetailed() ?: DtcClearResult.REFUSED
+
+    override fun isDtcProfileUnverified(): Boolean =
+        (selected() as? Obd2DiagnosticsCapable)?.isDtcProfileUnverified() ?: false
+
+    override fun dtcSupportInfo(): Map<String, String> =
+        (selected() as? Obd2DiagnosticsCapable)?.dtcSupportInfo().orEmpty()
+
     override fun isDiagnosticsAvailable(): Boolean =
         (selected() as? Obd2DiagnosticsCapable)?.isDiagnosticsAvailable() ?: false
 }

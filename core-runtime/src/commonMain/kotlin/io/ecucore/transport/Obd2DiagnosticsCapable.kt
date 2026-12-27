@@ -15,6 +15,16 @@ interface Obd2DiagnosticsCapable {
     /** Mode 04 - limpa DTCs e a MIL. Retorna true se a ECU confirmou (ack "44"). */
     suspend fun clearDtcCodes(): Boolean
 
+    /** Como [clearDtcCodes], distinguindo limpeza parcial, recusa e falta de resposta. */
+    suspend fun clearDtcCodesDetailed(): DtcClearResult =
+        if (clearDtcCodes()) DtcClearResult.CLEARED else DtcClearResult.REFUSED
+
+    /** true = a ECU não é a do perfil usado para decodificar: a lista de falhas pode estar errada. */
+    fun isDtcProfileUnverified(): Boolean = false
+
+    /** Dados técnicos da última leitura/limpeza, para suporte. Nunca inclui o chassi. */
+    fun dtcSupportInfo(): Map<String, String> = emptyMap()
+
     /**
      * Indica se a leitura/limpeza de DTC está de fato disponível agora. Implementações
      * diretas (que falam OBD2/KWP nativamente) sempre retornam true; wrappers que

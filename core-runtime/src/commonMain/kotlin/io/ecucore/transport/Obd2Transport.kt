@@ -1335,13 +1335,23 @@ class Obd2Transport(
             .distinctBy { it.code }
     }
 
-    override suspend fun clearDtcCodes(): Boolean {
+    override suspend fun clearDtcCodes(): Boolean =
+        clearDtcCodesDetailed().let { it == DtcClearResult.CLEARED || it == DtcClearResult.PARTIAL }
+
+    override suspend fun clearDtcCodesDetailed(): DtcClearResult {
         val response = runCatching {
             ioMutex.withLock { sendCommand("04", timeoutMs = currentFlags.preflightTimeoutMs + 1200L) }
         }.getOrElse { if (it is CancellationException) throw it else "" }
         // Modo 04 só cobre as falhas de emissões; as do fabricante saem pelo 14 FF FF FF.
         val renaultCleared = withRenaultUdsSession { isUdsClearAcknowledged(sendCommand("14FFFFFF", RENAULT_UDS_TIMEOUT_MS)) }
-        return isDtcClearAcknowledged(response) || renaultCleared == true
+        return when {
+            // 14 FF FF FF apaga todos os grupos, inclusive os de emissões.
+            renaultCleared == true -> DtcClearResult.CLEARED
+            isDtcClearAcknowledged(response) ->
+                if (renaultCleared == false) DtcClearResult.PARTIAL else DtcClearResult.CLEARED
+            renaultCleared == null && isEcuSilent(response) -> DtcClearResult.NO_RESPONSE
+            else -> DtcClearResult.REFUSED
+        }
     }
 
     private fun isEcuSilent(response: String): Boolean {

@@ -549,6 +549,8 @@ class PsaTransport(
     override suspend fun readPendingDtcCodes(): List<DtcCode> = obd2Delegate.readPendingDtcCodes()
     override suspend fun clearDtcCodes(): Boolean = obd2Delegate.clearDtcCodes()
 
+    override suspend fun clearDtcCodesDetailed(): DtcClearResult = obd2Delegate.clearDtcCodesDetailed()
+
     private fun onDelegateData(sample: EcuLiveData) {
         lastSaeSample = sample
         onDataReceived(applyOverlay(sample))

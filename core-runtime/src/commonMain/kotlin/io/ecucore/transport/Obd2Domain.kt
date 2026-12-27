@@ -147,8 +147,23 @@ fun classifyVehicleBrandHint(vin: String?, calibrationId: String?): VehicleBrand
 fun shouldPromoteToPsa(vehicleBrandHint: VehicleBrandHint): Boolean = vehicleBrandHint == VehicleBrandHint.PSA
 
 enum class DtcStatus {
+    /** Confirmada pela ECU (modo 03). Não diz se o defeito está acontecendo agora. */
     ACTIVE,
     PENDING,
+    /** O defeito está acontecendo agora: volta logo depois de limpar. */
+    PRESENT,
+    /** Só na memória: aconteceu antes, não está acontecendo agora. */
+    STORED,
+}
+
+enum class DtcClearResult {
+    /** A ECU confirmou a limpeza de todas as memórias de falhas. */
+    CLEARED,
+    /** Só parte das memórias foi confirmada. */
+    PARTIAL,
+    /** A ECU respondeu, mas não aceitou. */
+    REFUSED,
+    NO_RESPONSE,
 }
 
 data class DtcCode(
