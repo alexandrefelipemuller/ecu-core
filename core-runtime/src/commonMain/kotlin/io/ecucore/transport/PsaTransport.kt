@@ -273,6 +273,7 @@ class PsaTransport(
     private var o2ConsecutiveUnsupportedResponses: Int = 0
     @Volatile
     private var o2RetryAfterMs: Long = 0L
+    private var narrowbandO2Volts: Double? = null
     @Volatile
     private var investigationInProgress: Boolean = false
     @Volatile
@@ -447,6 +448,7 @@ class PsaTransport(
         schedulerResponses = 0
         o2ConsecutiveUnsupportedResponses = 0
         o2RetryAfterMs = 0L
+        narrowbandO2Volts = null
         preserveProbeContextForPolling = false
         oemProfile = OEM_PROFILES.last()
         restoredPersistedSession = false
@@ -703,6 +705,8 @@ class PsaTransport(
             null
         }
 
+        val o2Value = o2AfrX10 ?: snapshot.o2AfrX10 ?: currentLiveData.o2
+
         val updated = currentLiveData.copy(
             secl = ((MonotonicClock.nowMillis() - connectedAtMs) / 1000L).toInt(),
             rpm = snapshot.rpm ?: currentLiveData.rpm,
@@ -711,7 +715,9 @@ class PsaTransport(
             mapPressure = (snapshot.map ?: currentLiveData.mapPressure).coerceIn(0, 255),
             tps = snapshot.tps ?: currentLiveData.tps,
             advance = snapshot.candidateIgnitionAdvanceDeg?.roundToInt() ?: currentLiveData.advance,
-            o2 = o2AfrX10 ?: snapshot.o2AfrX10 ?: currentLiveData.o2,
+            o2 = o2Value,
+            o2UpstreamVolts = narrowbandO2Volts ?: currentLiveData.o2UpstreamVolts,
+            unavailableChannels = if (o2Value <= 0) setOf("o2") else emptySet(),
             batteryVoltage = snapshot.batteryVoltage ?: currentLiveData.batteryVoltage,
             candidateSpeedKph = snapshot.candidateSpeedKph ?: currentLiveData.candidateSpeedKph,
             candidateAccelPedalPosPct = snapshot.candidateAccelPedalPosPct ?: currentLiveData.candidateAccelPedalPosPct,
@@ -2104,7 +2110,7 @@ class PsaTransport(
     private suspend fun readStandardO2AfrX10(): Int? {
         val now = MonotonicClock.nowMillis()
         if (o2RetryAfterMs > now) return null
-        // Try wideband first (lambda-capable), then narrowband fallback.
+        // Só wideband informa lambda; a sonda comum (0114) fornece apenas a tensão.
         val widebandPids = listOf("0134", "0135", "0136", "0137", "0138", "0139", "013A", "013B")
         for (pid in widebandPids) {
             val afr = parseMode01Pid(pid, expectedDataLen = 4, trackUnsupported = true) { bytes ->
@@ -2114,16 +2120,8 @@ class PsaTransport(
             if (afr != null) return afr
             if (o2RetryAfterMs > MonotonicClock.nowMillis()) return null
         }
-        val narrowbandPids = listOf("0114", "0115", "0116", "0117", "0118", "0119", "011A", "011B")
-        for (pid in narrowbandPids) {
-            val afr = parseMode01Pid(pid, expectedDataLen = 2, trackUnsupported = true) { bytes ->
-                val voltage = bytes[0] * 0.005
-                val afrValue = (14.7 + ((voltage - 0.45) * 6.0)).coerceIn(10.0, 19.9)
-                (afrValue * 10.0).toInt()
-            }
-            if (afr != null) return afr
-            if (o2RetryAfterMs > MonotonicClock.nowMillis()) return null
-        }
+        narrowbandO2Volts = parseMode01Pid("0114", expectedDataLen = 2, trackUnsupported = true) { it[0] }?.let { it / 200.0 }
+            ?: narrowbandO2Volts
         return null
     }
 

@@ -1,9 +1,14 @@
 package io.ecucore.transport.sirius32
 
+import io.ecucore.EcuLiveData
 import io.ecucore.transport.DtcClearResult
 import io.ecucore.transport.DtcStatus
 import io.ecucore.transport.ScriptedElmConnection
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -256,6 +261,67 @@ class Sirius32DdtTest {
         assertEquals(listOf("P0638", "P0120", "P0120", "P0220", "P0220", "P0120"), list.map { it.code })
         assertTrue(list.all { it.status == DtcStatus.PRESENT })
         assertEquals(null, Marelli5nrDdt.parseDtcList("57060638FE", withNames = false))
+    }
+
+    /** Quadros reais do Clio 2005 (programa 00D4): MAP e borboleta vêm sempre zerados no 61 A2. */
+    @Test
+    fun program00D4LiveDataUsesOnlyWhatTheFrameCarries() = runTest {
+        suspend fun sampleOf(a2: String, a9: String = "NO DATA"): EcuLiveData {
+            val base = ddtEcu()
+            val conn = ScriptedElmConnection {
+                when (it) {
+                    "2180" -> "6180820053915204303031820040024600D450000203E2FF0000\r\r>"
+                    "21A2" -> "$a2\r\r>"
+                    "21A9" -> "$a9\r\r>"
+                    "21A4" -> "61A4C00800D688000000000002F88B03AD3C9600000000000000\r\r>"
+                    else -> base(it)
+                }
+            }
+            val got = CompletableDeferred<EcuLiveData>()
+            val t = Sirius32DdtTransport(conn, onDataReceived = { got.complete(it) }, onConnectionStateChanged = {}, onError = {})
+            return withContext(Dispatchers.Default) {
+                t.connect()
+                t.startLiveDataStream(50)
+                withTimeout(20_000) { got.await() }.also { t.stopLiveDataStream() }
+            }
+        }
+        // motor desligado: a sonda em fim de escala (0xFF) não é tensão medida
+        val keyOn = sampleOf("61A2F0081608D8000000000000FF32BE9E8A8002F0242020")
+        assertEquals(0, keyOn.rpm)
+        assertEquals(null, keyOn.o2UpstreamVolts)
+        assertEquals(0.488, keyOn.o2DownstreamVolts!!, 0.001)
+        val live = sampleOf("61A2F008D688D8000002F000000B2FD09EA58B02F0322222")
+        assertEquals(752, live.rpm)
+        assertEquals(90, live.coolantTemp)
+        assertEquals(0.107, live.o2UpstreamVolts!!, 0.001)
+        assertEquals(setOf("o2", "map"), live.unavailableChannels)
+        // borboleta estimada (byte 23): fechada = 0, acelerada registrada (0x55) = 25%
+        assertEquals(0, keyOn.tps)
+        assertEquals(1, live.tps)
+        assertEquals(25, sampleOf("61A280089688D80000032F0000492FD09EAA8902F0295554").tps)
+        // MAP estimado pela 21 A9 (byte 6 = 0x42 -> 34,7 kPa)
+        val withA9 = sampleOf("61A2F008D688D8000002F000000B2FD09EA58B02F0322222", "61A9000000420000000000000000000000000000000000")
+        assertEquals(35, withA9.mapPressure)
+        assertEquals(setOf("o2"), withA9.unavailableChannels)
+        // com o byte de MAP preenchido, o MAP do próprio quadro é usado
+        assertEquals(setOf("o2"), sampleOf("61A2F008D688D8000002F040000B2FD09EA58B02F0322222").unavailableChannels)
+    }
+
+    @Test
+    fun guessedMapIsDroppedWhenItContradictsEngineOff() {
+        val map = MapPlausibility()
+        map.offer(rpm = 750, kpa = 35.0)
+        assertEquals(35.0, map.kpa)
+        map.offer(rpm = 750, kpa = 10.3) // impossível
+        assertEquals(null, map.kpa)
+        map.offer(rpm = 0, kpa = 98.0)
+        assertEquals(98.0, map.kpa)
+        map.offer(rpm = 0, kpa = 35.0) // motor desligado sem pressão atmosférica: não é o MAP
+        map.offer(rpm = 750, kpa = 35.0)
+        assertEquals(null, map.kpa)
+        map.reset()
+        map.offer(rpm = 750, kpa = 35.0)
+        assertEquals(35.0, map.kpa)
     }
 
     @Test

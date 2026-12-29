@@ -122,7 +122,9 @@ data class LiveLogEntry(
     val gpsLongitude: Double?,
     val outputChannelBlockSize: Int,
     val outputChannelData: ByteArray?,
-    val gForce: GForce? = null
+    val gForce: GForce? = null,
+    /** Ver [EcuLiveData.unavailableChannels]: estes canais saem vazios na exportação. */
+    val unavailableChannels: Set<String> = emptySet()
 ) {
     companion object {
         fun fromLiveData(liveData: EcuLiveData, timestampMs: Long): LiveLogEntry {
@@ -148,7 +150,8 @@ data class LiveLogEntry(
                 gpsLongitude = liveData.gpsLongitude,
                 outputChannelBlockSize = liveData.outputChannelBlockSize,
                 outputChannelData = liveData.outputChannelData?.copyOf(),
-                gForce = liveData.gForce
+                gForce = liveData.gForce,
+                unavailableChannels = liveData.unavailableChannels
             )
         }
     }

@@ -72,6 +72,14 @@ class Sirius32DdtTransport(
         /** Só o endereço a 5 baud leva 2 s; qualquer byte enviado antes do fim aborta o init. */
         private const val KLINE_INIT_TIMEOUT_MS = 6000L
         private const val CYCLE_MIN_MS = 250L
+        /** Leituras seguidas sem resposta antes do primeiro aviso (uma perda isolada é normal na K-line). */
+        private const val FAILURES_BEFORE_ERROR = 3
+        private const val PROGRAM_CLIO_00D4 = "00D4"
+        private const val D4_THROTTLE_INDEX = 22
+        private const val D4_THROTTLE_CLOSED_RAW = 32
+        private const val A9_EVERY_CYCLES = 3
+        private const val A9_MAX_MISSES = 3
+        private const val O2_SATURATED_RAW = 0xFFL
     }
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -87,6 +95,9 @@ class Sirius32DdtTransport(
     private val isMarelli: Boolean get() = Marelli5nrDdt.matches(programCode)
     private val isSiriusVerified: Boolean get() = Sirius32Ddt.isFaultLayoutVerified(programCode)
     private var initMode = "slow"
+    private var a9Cycle = 0
+    private var a9Misses = 0
+    private val a9Map = MapPlausibility()
     @Volatile private var supportInfo: Map<String, String> = emptyMap()
 
     // ---- Conexão ------------------------------------------------------------------
@@ -122,8 +133,15 @@ class Sirius32DdtTransport(
                 // Sessão é opcional: algumas versões respondem 21 sem 10 A0.
                 openSessionLocked()
             }
+            a9Cycle = 0
+            a9Misses = 0
+            a9Map.reset()
             cachedFirmwareInfo = FirmwareInfo(
-                signature = if (isMarelli) "Magneti Marelli 5NR KWP2000/DDT" else "Siemens Sirius 32 (EMS3132) KWP2000/DDT",
+                signature = when {
+                    isMarelli -> "Magneti Marelli 5NR KWP2000/DDT"
+                    isSiriusVerified -> "Siemens Sirius 32 (EMS3132) KWP2000/DDT"
+                    else -> "Siemens Sirius 32 (programa ${programCode ?: "-"}) KWP2000/DDT"
+                },
                 productString = if (isMarelli) "MARELLI_5NR" else "SIRIUS32",
                 era = FirmwareEra.LEGACY,
                 family = EcuFamily.UNKNOWN,
@@ -192,7 +210,7 @@ class Sirius32DdtTransport(
             while (isActive && streaming && isConnected()) {
                 val ok = runCatching { pollLiveOnce() }.onFailure {
                     Logger.d(TAG, "poll falhou: ${it.message}")
-                    if (failures++ % 5 == 0) onError(it.message ?: "Sirius 32: falha ao ler dados ao vivo")
+                    if (++failures % 5 == FAILURES_BEFORE_ERROR) onError(it.message ?: "Sirius 32: falha ao ler dados ao vivo")
                 }.isSuccess
                 if (ok) failures = 0
                 delay(intervalMs.coerceAtLeast(CYCLE_MIN_MS))
@@ -232,14 +250,27 @@ class Sirius32DdtTransport(
         val rpm = v(f2, a2, "Régime moteur copie trame 3")?.roundToInt() ?: 0
         val coolant = v(f2, a2, "Température d eau copie trame 3")?.roundToInt() ?: 0
         val air = v(f2, a2, "Température d air copie trame 3")?.roundToInt() ?: 0
-        val mapKpa = (v(f2, a2, "Pression collecteur admission copie trame 3") ?: 1000.0) / 10.0
+        // Programas fora da EMS3132 (ex.: 00D4, Clio 2005) deixam estes bytes sempre em zero.
+        // MAP cru 0 não existe nem com o motor desligado: o canal não é informado neste trame.
+        fun rawA2(name: String): Long? = f2.items.firstOrNull { it.name == name }?.raw(a2)
+        val mapMissing = (rawA2("Pression collecteur admission copie trame 3") ?: 0L) == 0L
+        val tpsMissing = mapMissing && !isSiriusVerified &&
+            (rawA2("Position papillon copie trame 3") ?: 0L) == 0L
+        val a9Kpa = if (mapMissing && !isSiriusVerified) readMapFromA9(rpm) else null
+        val mapKpa = a9Kpa ?: ((v(f2, a2, "Pression collecteur admission copie trame 3") ?: 1000.0) / 10.0)
         val throttleDeg = v(f2, a2, "Position papillon copie trame 3") ?: 0.0
+        // HIPÓTESE (docs/renault-sirius32-00D4.md): borboleta no byte 23, 32 = fechada, 0,4°/bit como na EMS3132.
+        val guessedTpsDeg = a2.getOrNull(D4_THROTTLE_INDEX)
+            ?.takeIf { tpsMissing && programCode == PROGRAM_CLIO_00D4 }
+            ?.let { (it - D4_THROTTLE_CLOSED_RAW).coerceAtLeast(0) * 0.4 }
         val battery = v(f2, a2, "Tension batterie copie trame 3") ?: 0.0
-        val o2Up = v(f2, a2, "Tension de la sonde à oxygène amont copie trame 3")?.div(1000.0)
-        val o2Down = v(f2, a2, "Tension de la sonde à oxygène aval copie trame 3")?.div(1000.0)
+        // 0xFF = fim de escala do conversor (visto com o motor desligado), não é tensão da sonda.
+        fun probeVolts(name: String): Double? =
+            v(f2, a2, name)?.takeIf { rawA2(name) != O2_SATURATED_RAW }?.div(1000.0)
+        val o2Up = probeVolts("Tension de la sonde à oxygène amont copie trame 3")
+        val o2Down = probeVolts("Tension de la sonde à oxygène aval copie trame 3")
         val advance = v(f4, a4, "Avance à l allumage copie trame 5")?.roundToInt() ?: 0
         val injMs = v(f4, a4, "Temps d injection copie trame 5")
-        val afr = o2Up?.let { (14.7 + ((it - 0.45) * 6.0)).coerceIn(10.0, 19.9) }
 
         val sample = EcuLiveData(
             secl = 0,
@@ -248,19 +279,42 @@ class Sirius32DdtTransport(
             intakeTemp = air,
             mapPressure = mapKpa.roundToInt().coerceIn(0, 255),
             // Ângulo do potenciômetro (0,4°/bit) -> % assumindo curso útil de ~84°.
-            tps = (throttleDeg * 100.0 / 84.0).roundToInt().coerceIn(0, 100),
+            tps = ((guessedTpsDeg ?: throttleDeg) * 100.0 / 84.0).roundToInt().coerceIn(0, 100),
             batteryVoltage = battery,
             advance = advance,
-            o2 = ((afr ?: 0.0) * 10.0).roundToInt(),
+            // Sonda comum (narrowband) só indica rica/pobre: não há lambda para mostrar.
+            o2 = 0,
             engineStatus = if (rpm > 0) 0x01 else 0x00,
             sparkStatus = if (rpm > 0) 0x01 else 0x00,
             candidateInjectionDurationMs = injMs,
             o2UpstreamVolts = o2Up,
             o2DownstreamVolts = o2Down,
-            unavailableChannels = if (afr == null) setOf("o2") else emptySet(),
+            unavailableChannels = buildSet {
+                add("o2")
+                if (mapMissing && a9Kpa == null) add("map")
+                if (tpsMissing && guessedTpsDeg == null) add("tps")
+            },
         )
         lastSample = sample
         onDataReceived(sample)
+    }
+
+    /**
+     * MAP pela `21 A9` (somente leitura) quando o `61 A2` não o informa. A posição do byte vem do
+     * perfil EMS3132 e é HIPÓTESE nas outras centrais: [MapPlausibility] descarta o que não for pressão. As respostas
+     * cruas ficam no log de investigação e servem para mapear a central.
+     */
+    private suspend fun readMapFromA9(rpm: Int): Double? {
+        if (a9Misses < A9_MAX_MISSES && a9Cycle++ % A9_EVERY_CYCLES == 0) {
+            val item = Sirius32Ddt.frames.getValue(0xA9).items.first { it.name == "Pression collecteur absolue mesurée" }
+            val bytes = ioMutex.withLock { Sirius32Ddt.trameBytes(0xA9, sendLocked("21A9")) }
+            val raw = bytes?.let(item::raw)
+            if (raw == null || raw == 0L) a9Misses++ else {
+                a9Misses = 0
+                a9Map.offer(rpm, item.value(bytes)!! / 10.0)
+            }
+        }
+        return a9Map.kpa.takeIf { a9Misses < A9_MAX_MISSES }
     }
 
     // ---- Diagnóstico ----------------------------------------------------------------

@@ -42,7 +42,7 @@ data class EcuLiveData(
     /**
      * Canais que a ECU não informa. Os campos não-nulos correspondentes (ex.: `batteryVoltage`,
      * `advance`, `o2`) carregam só um valor padrão e NÃO devem ser exibidos como medidos.
-     * Valores: "battery", "advance", "o2".
+     * Valores: "battery", "advance", "o2", "map", "tps".
      */
     val unavailableChannels: Set<String> = emptySet(),
     /** Aceleração medida pelo aparelho (acelerômetro); nulo quando não há leitura. */

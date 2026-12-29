@@ -552,15 +552,15 @@ class Obd2Transport(
             probePreferredO2Pid()
         }
 
-        preferredO2PidHex?.let { command ->
+        // Sonda comum (narrowband) só indica rica/pobre: não vira AFR, apenas tensão (abaixo).
+        preferredO2PidHex?.takeIf { it.removePrefix("01").toIntOrNull(16) !in NARROWBAND_O2_PIDS }?.let { command ->
             if (shouldPoll(command, SLOW_POLL_INTERVAL_CYCLES)) {
                 o2AfrX10 = readO2AfrX10(command)
             }
         }
 
-        // Tensão das sondas O2 (PID 0x14/0x15 = A/200 V). O PID preferido de O2 já é lido
-        // acima para o AFR estimado, então não repetimos a mesma leitura.
-        if (preferredO2PidHex != "0114" && shouldPoll("0114", SLOW_POLL_INTERVAL_CYCLES)) {
+        // Tensão das sondas O2 (PID 0x14/0x15 = A/200 V).
+        if (shouldPoll("0114", SLOW_POLL_INTERVAL_CYCLES)) {
             o2UpVolts = readPidAdaptiveDoubleValue("0114") { bytes -> bytes[0] / 200.0 }
         }
         if (shouldPoll("0115", SLOW_POLL_INTERVAL_CYCLES)) {
@@ -578,7 +578,7 @@ class Obd2Transport(
 
         battery?.let { seenChannels += "battery" }
         advance?.let { seenChannels += "advance" }
-        (o2AfrX10 ?: o2UpVolts)?.let { seenChannels += "o2" }
+        o2AfrX10?.let { seenChannels += "o2" }
         // Só declara "indisponível" depois de dar tempo a todos os PIDs lentos (SLOW_POLL)
         // de serem tentados pelo menos uma vez.
         val unavailable = if (pollCycleCount > SLOW_POLL_INTERVAL_CYCLES * 2) {
@@ -1162,15 +1162,6 @@ class Obd2Transport(
                 }
             }
 
-            command.removePrefix("01").toIntOrNull(16) in NARROWBAND_O2_PIDS -> {
-                readPidAdaptiveIntValue(command) { bytes ->
-                    if (bytes.size < 2) return@readPidAdaptiveIntValue currentLiveData.o2
-                    val voltage = bytes[0] * 0.005
-                    val afr = (14.7 + ((voltage - 0.45) * 6.0)).coerceIn(10.0, 19.9)
-                    (afr * 10.0).roundToInt()
-                }
-            }
-
             else -> null
         }
     }
@@ -1195,13 +1186,6 @@ class Obd2Transport(
                         if (bytes.size < 4) return@readPidValue currentLiveData.o2
                         val lambda = ((bytes[0] shl 8) or bytes[1]).toDouble() / 32768.0
                         (lambda * 14.7 * 10.0).roundToInt().coerceIn(80, 220)
-                    }
-
-                    command.removePrefix("01").toIntOrNull(16) in NARROWBAND_O2_PIDS -> {
-                        if (bytes.size < 2) return@readPidValue currentLiveData.o2
-                        val voltage = bytes[0] * 0.005
-                        val afr = (14.7 + ((voltage - 0.45) * 6.0)).coerceIn(10.0, 19.9)
-                        (afr * 10.0).roundToInt()
                     }
 
                     else -> currentLiveData.o2

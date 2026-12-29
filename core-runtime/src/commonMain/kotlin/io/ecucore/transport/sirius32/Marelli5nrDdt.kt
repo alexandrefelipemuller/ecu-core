@@ -97,14 +97,15 @@ object Marelli5nrDdt {
             tps = (throttle * 100.0 / 84.0).roundToInt().coerceIn(0, 100),
             batteryVoltage = a0[9] * 0.1,
             advance = 0,
-            o2 = ((14.7 + (o2Up - 0.45) * 6.0).coerceIn(10.0, 19.9) * 10.0).roundToInt(),
+            // Sonda comum (narrowband) só indica rica/pobre: não há lambda para mostrar.
+            o2 = 0,
             engineStatus = if (rpm > 0) 0x01 else 0x00,
             sparkStatus = if (rpm > 0) 0x01 else 0x00,
             candidateSpeedKph = a0[13],
             candidateThrottleAngleDeg = throttle,
             o2UpstreamVolts = o2Up,
             o2DownstreamVolts = a0[18] * 0.0196,
-            unavailableChannels = setOf("advance"),
+            unavailableChannels = setOf("advance", "o2"),
         )
     }
 }

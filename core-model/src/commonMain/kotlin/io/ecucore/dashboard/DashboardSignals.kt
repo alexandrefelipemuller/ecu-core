@@ -35,12 +35,30 @@ val SIGNAL_UNIT_OVERRIDES = mapOf(
 /** `EcuLiveData.o2` guarda o AFR ×10 (ex.: 147 = 14.7) em todos os parsers. */
 private const val AFR_X10_SCALE = 10.0
 
+private val LAMBDA_FIELDS = setOf(
+    "lambda", "lam", "λ", "lambdaValue", "targetLambda", "targetAFR", "afrTarget", "afrtgt1", "afr"
+)
+
+/** true = a ECU não mede este sinal: o campo traz só um valor padrão e deve aparecer como "--". */
+fun isSignalUnavailable(liveData: EcuLiveData, fieldName: String): Boolean {
+    val missing = liveData.unavailableChannels
+    return when (fieldName) {
+        "map", PETROL_CENTER_SIGNAL_BOOST_KPA, PETROL_CENTER_SIGNAL_BOOST_BAR, PETROL_CENTER_SIGNAL_BOOST_PSI -> "map" in missing
+        "tps" -> "tps" in missing
+        "batteryVoltage" -> "battery" in missing
+        "advance" -> "advance" in missing && liveData.candidateIgnitionAdvanceDeg == null
+        // Sem canais nativos, AFR 0 significa "nunca lido".
+        in LAMBDA_FIELDS -> "o2" in missing || (liveData.o2 <= 0 && liveData.outputChannelData == null)
+        else -> false
+    }
+}
+
 fun resolveSignalSourceValue(
     liveData: EcuLiveData?,
     fieldName: String,
     stoichRatio: Double = 14.7
 ): Pair<Double, String>? {
-    if (liveData == null) return null
+    if (liveData == null || isSignalUnavailable(liveData, fieldName)) return null
 
     when (fieldName) {
         PETROL_CENTER_SIGNAL_BOOST_KPA -> return (liveData.mapPressure - 100).toDouble() to "kPa"
